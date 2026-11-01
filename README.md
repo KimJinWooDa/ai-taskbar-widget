@@ -98,7 +98,7 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 |---|---|---|
 | **Claude 사용량** | 항상 | 세션·주간·모델별 잔량과 리셋 시각 |
 | **Codex 사용량** | Codex 실행 중일 때만 | 계정에 있는 창(일간·주간)만, 보통 한 줄 |
-| **OpenCode 사용량** | OpenCode 실행 중 + Go 구독 연결 시 | 5시간·주간·월간, 콘솔과 같은 값 |
+| **OpenCode 사용량** (`OC`) | OpenCode 실행 중 + Go 구독 연결 시 | Claude 오른쪽에 5시간·주간·월간, 콘솔과 같은 값 |
 | **루틴 알림** | 안 읽은 알림이 있을 때만 | 안 읽은 결과 건수 |
 
 > [!TIP]

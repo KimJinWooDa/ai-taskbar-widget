@@ -157,19 +157,67 @@ class OpenCodePanelTests(unittest.TestCase):
         lines = self._bar([self._win(300, 0), self._win(10080, 25),
                            self._win(43200, 8)])._opencode_panel()["lines"]
         self.assertEqual([(l[0], l[1], l[5]) for l in lines],
-                         [("OpenCode", "0%", ""), ("주간", "25%", ""),
+                         [("OC", "0%", ""), ("주간", "25%", ""),
                           ("월간", "8%", "")])
 
     def test_first_row_tags_window_when_five_hour_missing(self):
         lines = self._bar([self._win(10080, 25),
                            self._win(43200, 8)])._opencode_panel()["lines"]
         self.assertEqual((lines[0][0], lines[0][1], lines[0][5]),
-                         ("OpenCode", "25%", "주간"))
+                         ("OC", "25%", "주간"))
         self.assertEqual(lines[1][0], "월간")
 
     def test_hidden_while_opencode_not_running(self):
         bar = self._bar([self._win(300, 0)], running=("claude",))
         self.assertIsNone(bar._opencode_panel())
+
+    def test_sits_right_of_claude(self):
+        bar = self._bar([self._win(300, 13)],
+                        running=("claude", "codex", "opencode"))
+        reset = time.time() + 3600
+        bar.app.update_info = None
+        bar.app.notifications = types.SimpleNamespace(
+            snapshot=lambda: ([], []))
+        bar.app.codex_usage = {"windows": [self._win(300, 47)],
+                               "ts": time.time()}
+        bar.app.rows = [("현재 세션", 41, reset)]
+        bar.app.auth_notice = None
+        self.assertEqual([p["lines"][0][0] for p in bar._panels()],
+                         ["Codex", "Claude", "OC"])
+
+
+class ClaudePanelTests(unittest.TestCase):
+    """서버가 5시간 세션을 빼고 보내면(five_hour: null) 줄을 당겨 올린다."""
+
+    def _lines(self, rows, notice=None):
+        bar = object.__new__(widget.FloatingBar)
+        bar._panel_width = lambda lines: 0
+        bar._disp_pct = lambda pct: pct
+        bar._value_color = lambda pct: "#000000"
+        bar.app = types.SimpleNamespace(cfg={}, rows=rows,
+                                        auth_notice=notice)
+        return [(l[0], l[1], l[5]) for l in bar._usage_panel()["lines"]]
+
+    def setUp(self):
+        reset = time.time() + 3600
+        self.sess = ("현재 세션", 41, reset)
+        self.week = ("주간 (모든 모델)", 99, reset)
+        self.model = ("주간 Fable", 0, reset)
+
+    def test_full_layout_unchanged(self):
+        self.assertEqual(self._lines([self.sess, self.week, self.model]),
+                         [("Claude", "41%", ""), ("주간", "99%", ""),
+                          ("Fable", "0%", "")])
+
+    def test_missing_session_pulls_rows_up(self):
+        self.assertEqual(self._lines([self.week, self.model]),
+                         [("Claude", "99%", "주간"), ("Fable", "0%", ""),
+                          ("", "", "")])
+
+    def test_notice_keeps_last_line(self):
+        lines = self._lines([self.week, self.model], notice="재로그인 필요")
+        self.assertEqual(lines[0], ("Claude", "99%", "주간"))
+        self.assertEqual(lines[2], ("재로그인 필요", "", ""))
 
 
 class RunningClientTests(unittest.TestCase):

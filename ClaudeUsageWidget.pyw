@@ -32,7 +32,7 @@ from skill_tracker import TrackerService
 from notifications import (NotificationService, LOG_PATH as NOTIFY_LOG,
                            ago as notify_ago, run_target as notify_run_target)
 
-__version__ = "3.19.0"
+__version__ = "3.19.1"
 
 APP_NAME = "ClaudeUsageWidget"
 HOME = os.path.expanduser("~")
@@ -1741,7 +1741,7 @@ class FloatingBar(threading.Thread):
     """
 
     LINES = 3               # 작업표시줄 48px에 12px 줄 3개 + 여백 6px
-    MAX_PANELS = 5          # 업데이트 + 루틴 알림 + OpenCode·Codex·Claude 사용량
+    MAX_PANELS = 5          # 업데이트 + 루틴 알림 + Codex·Claude·OC 사용량
     PANEL_GAP = 20
     ACCENTS = {"claude": "#d97757", "codex": "#45a79a", "notify": "#c58a1a",
                "update": "#4f86e8", "opencode": "#cf6a8b"}
@@ -2443,7 +2443,8 @@ class FloatingBar(threading.Thread):
         """OpenCode Go 사용량 — Codex 패널과 같은 꼴로 5시간 · 주간 · 월간.
 
         콘솔(opencode.ai)의 세 창과 같은 순서다. 앱명 줄에 5시간 값이
-        붙는 것도 Claude·Codex 패널의 첫 줄과 같다.
+        붙는 것도 Claude·Codex 패널의 첫 줄과 같다. 앱명은 줄여서 "OC"
+        (2026-11-01 사용자 지시).
         """
         snap = self.app.opencode_usage
         if not snap or not snap.get("windows"):
@@ -2459,7 +2460,7 @@ class FloatingBar(threading.Thread):
                 # 5시간 창이 빠진 응답이면 첫 줄 값이 무슨 창인지 꼬리표로
                 # 밝힌다 — Codex의 주간 하나뿐인 요금제와 같은 처리
                 tag = "" if win["minutes"] == 300 else name
-                lines.append(self._window_row("OpenCode", win, accent,
+                lines.append(self._window_row("OC", win, accent,
                                               accent, tag))
             else:
                 lines.append(self._window_row(name, win, None, accent))
@@ -2483,29 +2484,41 @@ class FloatingBar(threading.Thread):
                 model = (pct, reset)
                 mname = label[3:]           # "주간 Fable" → "Fable"
         lines = []
-        # 첫 줄에 어느 앱의 사용량인지 표기 — Codex 패널과 헷갈리지 않게
-        picks = (("Claude", sess), ("주간", week), (mname, model))
-        for idx, (title, row) in enumerate(picks):
-            if idx == self.LINES - 1 and notice:    # 마지막 줄을 재발급 안내로
-                lines.append((notice, "", "", "#da3633", "#da3633", ""))
-            elif row:
-                pct, reset = row
-                t = short_reset(reset)
-                lines.append((title, f"{round(self._disp_pct(pct))}%",
-                              f" · {t}" if t else "",
-                              self.ACCENTS["claude"] if idx == 0 else None,
-                              self._value_color(pct), ""))
+        # 있는 창만 위에서부터 채운다 — 서버가 5시간 세션을 빼고 보내면
+        # (2026-10-31부터 five_hour: null) 첫 줄이 비면서 앱명까지 사라졌다.
+        # 이제 주간·모델 줄이 한 칸씩 올라오고, 세션이 돌아오면 다시 내려간다.
+        picks = [(name, row) for name, row in
+                 (("세션", sess), ("주간", week), (mname, model)) if row]
+        for idx, (name, (pct, reset)) in enumerate(picks):
+            t = short_reset(reset)
+            if idx == 0:
+                # 첫 줄은 늘 앱명 — Codex 패널과 헷갈리지 않게. 세션이 아닌
+                # 값이 올라왔으면 무슨 창인지 꼬리표로 밝힌다(Codex와 같은 처리)
+                title, tag = "Claude", "" if name == "세션" else name
             else:
+                title, tag = name, ""
+            lines.append((title, f"{round(self._disp_pct(pct))}%",
+                          f" · {t}" if t else "",
+                          self.ACCENTS["claude"] if idx == 0 else None,
+                          self._value_color(pct), tag))
+        if notice:                              # 마지막 줄을 재발급 안내로
+            lines = lines[:self.LINES - 1]
+            while len(lines) < self.LINES - 1:
                 lines.append(("", "", "", None, None, ""))
+            lines.append((notice, "", "", "#da3633", "#da3633", ""))
+        while len(lines) < self.LINES:
+            lines.append(("", "", "", None, None, ""))
         return {"width": self._panel_width(lines), "lines": lines}
 
     def _panels(self):
-        """왼쪽부터 루틴 알림 · OpenCode · Codex · Claude 사용량. 스킬 확인은
-        바가 아니라 스킬 내역 창에서 한다(바 클릭 또는 트레이 메뉴).
+        """왼쪽부터 루틴 알림 · Codex · Claude · OC(OpenCode) 사용량. 스킬
+        확인은 바가 아니라 스킬 내역 창에서 한다(바 클릭 또는 트레이 메뉴).
 
         바는 오른쪽 끝이 앵커라 왼쪽으로 자라므로, 자주 나타났다 사라지는
         패널일수록 왼쪽에 둔다 — 알림이 가장 잦고, Codex는 기록이 8일
-        넘게 없을 때만 빠진다.
+        넘게 없을 때만 빠진다. OC만 예외로 Claude 오른쪽 끝이다
+        (2026-11-01 사용자 지시) — OpenCode를 켜고 끌 때 그 폭만큼 왼쪽
+        패널들이 옮겨 간다.
         """
         panels, kinds = [], []
         # 업데이트 소식은 가장 드물게 나타났다 사라지므로 맨 왼쪽
@@ -2517,10 +2530,6 @@ class FloatingBar(threading.Thread):
         if notify:
             panels.append(notify)
             kinds.append("notify")
-        opencode = self._opencode_panel()
-        if opencode:
-            panels.append(opencode)
-            kinds.append("usage")
         codex = self._codex_panel()
         if codex:
             panels.append(codex)
@@ -2528,6 +2537,10 @@ class FloatingBar(threading.Thread):
         usage = self._usage_panel()
         if usage:
             panels.append(usage)
+            kinds.append("usage")
+        opencode = self._opencode_panel()
+        if opencode:
+            panels.append(opencode)
             kinds.append("usage")
         # 클릭한 자리가 어느 패널인지 판정할 때 쓴다 (_panel_kind_at)
         self._panel_kinds = kinds[:self.MAX_PANELS]
