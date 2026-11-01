@@ -79,7 +79,8 @@ def running_clients() -> tuple[str, ...]:
     override = os.environ.get("SKILL_WIDGET_CLIENTS")
     if override:
         requested = [x.strip().lower() for x in override.split(",")]
-        return tuple(x for x in ("claude", "codex") if x in requested)
+        return tuple(x for x in ("claude", "codex", "opencode")
+                     if x in requested)
     names: set[str] = set()
     try:
         kernel = ctypes.windll.kernel32
@@ -103,6 +104,10 @@ def running_clients() -> tuple[str, ...]:
     # Exact match avoids Codex command runners and code-mode helper processes.
     if "codex.exe" in names:
         clients.append("codex")
+    # The desktop app runs OpenCode.exe + opencode-cli.exe; the terminal
+    # build is opencode.exe.
+    if "opencode.exe" in names or "opencode-cli.exe" in names:
+        clients.append("opencode")
     return tuple(clients)
 
 

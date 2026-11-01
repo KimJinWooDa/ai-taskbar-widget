@@ -19,6 +19,7 @@ import re
 import sys
 import time
 import socket
+import sqlite3
 import threading
 import queue
 import logging
@@ -31,7 +32,7 @@ from skill_tracker import TrackerService
 from notifications import (NotificationService, LOG_PATH as NOTIFY_LOG,
                            ago as notify_ago, run_target as notify_run_target)
 
-__version__ = "3.18.5"
+__version__ = "3.19.0"
 
 APP_NAME = "ClaudeUsageWidget"
 HOME = os.path.expanduser("~")
@@ -394,6 +395,144 @@ def codex_merge(snap):
     _codex_last = {"windows": wins, "ts": (snap or _codex_last)["ts"],
                    "plan": _codex_plan}
     return _codex_last
+
+
+# ---------------- OpenCode Go 사용량
+#
+# 공식 조회(zen/go/v1/usage) 하나뿐이다 — 로컬 세션 기록에는 서버가 5시간
+# 창을 세는 기준 시각이 없어 콘솔 값과 맞출 수 없다. 키는 OpenCode에서
+# "OpenCode Go"를 연결할 때 저장된 것을 읽기만 한다(새 버전은 opencode.db의
+# credential 표, 옛 버전은 auth.json). 연결된 키가 없으면 패널도 없다.
+OPENCODE_DATA_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
+    "opencode")
+OPENCODE_DB_PATH = os.path.join(OPENCODE_DATA_DIR, "opencode.db")
+OPENCODE_AUTH_PATH = os.path.join(OPENCODE_DATA_DIR, "auth.json")
+OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
+OPENCODE_WINDOWS = (("rolling", 300), ("weekly", 10080), ("monthly", 43200))
+OPENCODE_KEEP_SEC = 900             # 조회가 이만큼 연달아 실패하면 값을 내린다
+
+_opencode_note = None               # 마지막 조회 결과 사유 — 바뀔 때만 로그
+
+
+def _opencode_secret(raw):
+    """credential 값(JSON) 하나에서 Bearer로 쓸 비밀값 — 못 쓰면 None."""
+    try:
+        cred = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return None
+    if not isinstance(cred, dict):
+        return None
+    if cred.get("type") in ("key", "api"):
+        secret = cred.get("key")
+    elif cred.get("type") == "oauth":
+        expires = cred.get("expires")
+        if isinstance(expires, (int, float)) and expires / 1000 <= time.time():
+            return None                 # 만료 — 갱신은 OpenCode 몫이다
+        secret = cred.get("access")
+    else:
+        return None
+    if not isinstance(secret, str) or not secret.strip():
+        return None
+    return secret.strip()
+
+
+def opencode_go_key():
+    """OpenCode에 연결된 Go 키 — 없으면 None.
+
+    Go 전용 연결(opencode-go)이 일반 OpenCode 로그인(opencode)보다 먼저다.
+    credential 표가 있는 버전이면 auth.json은 보지 않는다 — 표로 옮겨 간
+    뒤 로그아웃한 옛 키를 되살리지 않게.
+    """
+    env = (os.environ.get("OPENCODE_API_KEY") or "").strip()
+    if env:
+        return env
+    if os.path.exists(OPENCODE_DB_PATH):
+        uri = "file:{}?mode=ro".format(urllib.parse.quote(
+            OPENCODE_DB_PATH.replace("\\", "/"), safe="/:"))
+        con = sqlite3.connect(uri, uri=True, timeout=1)
+        try:
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                           " AND name = 'credential'").fetchone():
+                rows = dict(con.execute(
+                    "SELECT integration_id, value FROM credential"
+                    " WHERE active = 1"
+                    " AND integration_id IN ('opencode-go', 'opencode')"))
+                return (_opencode_secret(rows.get("opencode-go"))
+                        or _opencode_secret(rows.get("opencode")))
+        finally:
+            con.close()
+    try:
+        with open(OPENCODE_AUTH_PATH, encoding="utf-8-sig") as f:
+            return _opencode_secret(json.load(f).get("opencode-go"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _opencode_window(win, minutes, now):
+    """응답의 창 하나 → 바의 창 꼴 {"pct", "resets_at", "minutes"}.
+
+    쓴 비율은 0~100이 바로 오고, 리셋은 시각(resetsAt) 또는 남은 초
+    (resetInSec)로 온다 — 어느 쪽이 와도 받는다.
+    """
+    if not isinstance(win, dict):
+        return None
+    pct = next((win[k] for k in ("percent", "usagePercent", "usedPercent")
+                if isinstance(win.get(k), (int, float))), None)
+    if pct is None:
+        return None
+    resets = None
+    if isinstance(win.get("resetInSec"), (int, float)):
+        resets = now + win["resetInSec"]
+    else:
+        at = win.get("resetsAt") or win.get("resetAt")
+        try:
+            if isinstance(at, (int, float)):
+                resets = at / 1000 if at > 1e12 else float(at)
+            elif isinstance(at, str):
+                resets = datetime.datetime.fromisoformat(
+                    at.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError):
+            resets = None
+    return {"pct": max(0.0, min(100.0, float(pct))),
+            "resets_at": resets, "minutes": minutes}
+
+
+def opencode_usage_api():
+    """OpenCode Go 구독 사용량 — 키가 없거나 조회가 실패하면 None.
+
+    응답은 {"usage": {"rolling": …, "weekly": …, "monthly": …}} 꼴이고
+    콘솔(opencode.ai)의 5-hour window · Weekly · Monthly와 같은 값이다.
+    """
+    global _opencode_note
+    try:
+        key = opencode_go_key()
+        if not key:
+            raise LookupError("no OpenCode Go key")
+        req = urllib.request.Request(OPENCODE_USAGE_URL, headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+            "User-Agent": f"ai-taskbar-widget/{__version__}"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        usage = (data or {}).get("usage") or {}
+        now = time.time()
+        wins = [w for w in (_opencode_window(usage.get(name), minutes, now)
+                            for name, minutes in OPENCODE_WINDOWS) if w]
+        if not wins:
+            raise ValueError("no usage windows")
+    except Exception as e:                  # 키 없음·만료·오프라인 모두
+        note = (f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError)
+                else type(e).__name__)
+        if note != _opencode_note:
+            _opencode_note = note
+            log.info("opencode usage api unavailable (%s)", note)
+        return None
+    if _opencode_note != "ok":
+        _opencode_note = "ok"
+        log.info("opencode usage api ok: %s",
+                 [(w["minutes"], round(w["pct"])) for w in wins])
+    return {"windows": wins, "ts": now}
 
 
 # 로컬 SKILL.md가 없는 내장 스킬들의 기본 설명 (한국어로 미리 조사해 내장)
@@ -1602,10 +1741,10 @@ class FloatingBar(threading.Thread):
     """
 
     LINES = 3               # 작업표시줄 48px에 12px 줄 3개 + 여백 6px
-    MAX_PANELS = 4          # 업데이트 + 루틴 알림 + Codex 사용량 + Claude 사용량
+    MAX_PANELS = 5          # 업데이트 + 루틴 알림 + OpenCode·Codex·Claude 사용량
     PANEL_GAP = 20
     ACCENTS = {"claude": "#d97757", "codex": "#45a79a", "notify": "#c58a1a",
-               "update": "#4f86e8"}
+               "update": "#4f86e8", "opencode": "#cf6a8b"}
     FONT_PX = -10           # 음수 = 픽셀 지정. 8pt(11px)에서 한 단계만 줄인 값
     PAD = 8                 # 좌우 여백 — 모든 줄의 라벨이 여기서 시작한다
     TICK_MS = 500           # 전체화면 전환을 늦게 알아채지 않도록 짧게 (2초→0.5초)
@@ -2270,31 +2409,60 @@ class FloatingBar(threading.Thread):
         if "codex" not in self.app.skill_tracker.snapshot()[0]:
             return None
         accent = self.ACCENTS["codex"]
-        now = time.time()
-
-        def row(label, win, lcolor, tag=""):
-            resets = win.get("resets_at")
-            if resets and now >= resets:
-                return (label, "—", " · 리셋 지남", lcolor, accent, tag)
-            t = short_reset(resets)
-            return (label, f"{round(self._disp_pct(win['pct']))}%",
-                    f" · {t}" if t else "",
-                    lcolor, self._value_color(win["pct"]), tag)
+        row = self._window_row
 
         # 이틀 미만 창(일간류)만 앱명 줄에, 그 이상은 "주간" 줄로
         short = [w for w in snap["windows"] if (w.get("minutes") or 0) < 2880]
         week = [w for w in snap["windows"] if (w.get("minutes") or 0) >= 2880]
         if short:
-            lines = [row("Codex", short[0], accent)]
+            lines = [row("Codex", short[0], accent, accent)]
         elif week:
             # 주간 창 하나뿐인 요금제(ChatGPT Pro 등) — 앱명 줄을 빈칸으로
             # 두지 않고 주간 값을 올리되, 세션 값으로 오해하지 않게 꼬리표를
             # 단다. Claude 패널의 첫 줄과 규격이 어긋나 보이지 않는 선.
-            lines = [row("Codex", week.pop(0), accent, "주간")]
+            lines = [row("Codex", week.pop(0), accent, accent, "주간")]
         else:
             lines = [("Codex", "", "", accent, accent, "")]
         for win in week[:self.LINES - 1]:
-            lines.append(row("주간", win, None))
+            lines.append(row("주간", win, None, accent))
+        while len(lines) < self.LINES:
+            lines.append(("", "", "", None, None, ""))
+        return {"width": self._panel_width(lines), "lines": lines}
+
+    def _window_row(self, label, win, lcolor, accent, tag=""):
+        """창 하나를 바 한 줄로 — 리셋 지난 값은 지어내지 않고 '리셋 지남'."""
+        resets = win.get("resets_at")
+        if resets and time.time() >= resets:
+            return (label, "—", " · 리셋 지남", lcolor, accent, tag)
+        t = short_reset(resets)
+        return (label, f"{round(self._disp_pct(win['pct']))}%",
+                f" · {t}" if t else "",
+                lcolor, self._value_color(win["pct"]), tag)
+
+    def _opencode_panel(self):
+        """OpenCode Go 사용량 — Codex 패널과 같은 꼴로 5시간 · 주간 · 월간.
+
+        콘솔(opencode.ai)의 세 창과 같은 순서다. 앱명 줄에 5시간 값이
+        붙는 것도 Claude·Codex 패널의 첫 줄과 같다.
+        """
+        snap = self.app.opencode_usage
+        if not snap or not snap.get("windows"):
+            return None
+        if "opencode" not in self.app.skill_tracker.snapshot()[0]:
+            return None
+        accent = self.ACCENTS["opencode"]
+        names = {300: "5시간", 10080: "주간", 43200: "월간"}
+        lines = []
+        for win in snap["windows"][:self.LINES]:
+            name = names[win["minutes"]]
+            if not lines:
+                # 5시간 창이 빠진 응답이면 첫 줄 값이 무슨 창인지 꼬리표로
+                # 밝힌다 — Codex의 주간 하나뿐인 요금제와 같은 처리
+                tag = "" if win["minutes"] == 300 else name
+                lines.append(self._window_row("OpenCode", win, accent,
+                                              accent, tag))
+            else:
+                lines.append(self._window_row(name, win, None, accent))
         while len(lines) < self.LINES:
             lines.append(("", "", "", None, None, ""))
         return {"width": self._panel_width(lines), "lines": lines}
@@ -2332,7 +2500,7 @@ class FloatingBar(threading.Thread):
         return {"width": self._panel_width(lines), "lines": lines}
 
     def _panels(self):
-        """왼쪽부터 루틴 알림 · Codex 사용량 · Claude 사용량. 스킬 확인은
+        """왼쪽부터 루틴 알림 · OpenCode · Codex · Claude 사용량. 스킬 확인은
         바가 아니라 스킬 내역 창에서 한다(바 클릭 또는 트레이 메뉴).
 
         바는 오른쪽 끝이 앵커라 왼쪽으로 자라므로, 자주 나타났다 사라지는
@@ -2349,6 +2517,10 @@ class FloatingBar(threading.Thread):
         if notify:
             panels.append(notify)
             kinds.append("notify")
+        opencode = self._opencode_panel()
+        if opencode:
+            panels.append(opencode)
+            kinds.append("usage")
         codex = self._codex_panel()
         if codex:
             panels.append(codex)
@@ -3626,6 +3798,7 @@ class TrayApp:
         self.cfg = load_config()
         self.skill_tracker = TrackerService()
         self.codex_usage = None         # 워커가 쓰고 Tk 틱이 읽는다
+        self.opencode_usage = None      # 〃
         self.notifications = NotificationService()
         self.notes_requested = threading.Event()
         self.details_requested = threading.Event()
@@ -4218,6 +4391,7 @@ class TrayApp:
     def _skill_loop(self):
         first = True
         ticks = 0
+        opencode_seen = False
         while not self.stop_evt.is_set():
             try:
                 self.skill_tracker.refresh(force=first)
@@ -4244,6 +4418,17 @@ class TrayApp:
                                                    or codex_rate_snapshot())
                 except Exception:
                     log.exception("codex usage scan failed")
+            # OpenCode는 폴백 기록이 없어서, 켜지는 순간 바로 한 번 조회해야
+            # 패널이 최대 1분 늦게 뜨지 않는다
+            running = "opencode" in self.skill_tracker.snapshot()[0]
+            if running and (not opencode_seen or ticks % 30 == 0):
+                snap = opencode_usage_api()
+                last = self.opencode_usage
+                # 일시적인 조회 실패로 패널이 깜빡이지 않게 잠시 직전 값을 둔다
+                if snap or not last or \
+                        time.time() - last["ts"] > OPENCODE_KEEP_SEC:
+                    self.opencode_usage = snap
+            opencode_seen = running
             first = False
             ticks += 1
             self.stop_evt.wait(2)

@@ -98,6 +98,7 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 |---|---|---|
 | **Claude 사용량** | 항상 | 세션·주간·모델별 잔량과 리셋 시각 |
 | **Codex 사용량** | Codex 실행 중일 때만 | 계정에 있는 창(일간·주간)만, 보통 한 줄 |
+| **OpenCode 사용량** | OpenCode 실행 중 + Go 구독 연결 시 | 5시간·주간·월간, 콘솔과 같은 값 |
 | **루틴 알림** | 안 읽은 알림이 있을 때만 | 안 읽은 결과 건수 |
 
 > [!TIP]
@@ -117,6 +118,8 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 - Codex 값은 Codex 로그인(auth.json)으로 **공식 사용량을 직접 조회**합니다.
   조회가 안 되면(오프라인·토큰 만료) 세션 로그의 마지막 기록으로 폴백하며,
   이 값은 과거 기록이라 실제와 다를 수 있습니다.
+- OpenCode 값은 OpenCode에 저장된 로그인(opencode.db)으로 Go 구독 사용량을
+  조회합니다. 폴백이 없어서 OpenCode에서 Go를 연결하지 않았으면 패널도 없습니다.
 - 스킬 활동은 바에 표시하지 않습니다 → [스킬 집계](#스킬-집계)
 
 </details>
@@ -211,6 +214,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude\scheduled-tas
 | Claude 사용량 조회 | `api.anthropic.com` | 로그인 토큰으로 잔량만 읽기 |
 | Claude 토큰 갱신 | `platform.claude.com` | 만료된 로그인 토큰 갱신 |
 | Codex 사용량 조회 | `chatgpt.com` | auth.json 토큰으로 잔량만 읽기 |
+| OpenCode 사용량 조회 | `opencode.ai` | OpenCode 로그인 토큰으로 Go 잔량만 읽기 |
 | 업데이트 확인 (6시간마다) | `api.github.com` | 최신 릴리스 버전·패치노트만 읽기 |
 | 업데이트 설치 (자동, 끌 수 있음) · `install.cmd` | `github.com` | 릴리스의 새 EXE 다운로드 |
 | 업데이트 확인 (소스 실행일 때만) | `raw.githubusercontent.com` | CHANGELOG.md 읽기 |
