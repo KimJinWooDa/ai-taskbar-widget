@@ -101,8 +101,7 @@ class OpenCodeUsageApiTests(unittest.TestCase):
 
         with mock.patch.object(widget, "opencode_go_key",
                                return_value="go-key"), \
-                mock.patch.object(widget.urllib.request, "urlopen",
-                                  fake_urlopen):
+                mock.patch.object(widget, "authorized_urlopen", fake_urlopen):
             return widget.opencode_usage_api(), seen
 
     def test_percent_and_reset_time(self):

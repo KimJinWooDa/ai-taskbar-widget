@@ -24,6 +24,7 @@ import threading
 import queue
 import logging
 import datetime
+import math
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -31,8 +32,9 @@ import urllib.parse
 from skill_tracker import TrackerService
 from notifications import (NotificationService, LOG_PATH as NOTIFY_LOG,
                            ago as notify_ago, run_target as notify_run_target)
+from usage_providers import PROVIDERS, PROVIDER_BY_KEY
 
-__version__ = "3.19.1"
+__version__ = "3.20.0"
 
 APP_NAME = "ClaudeUsageWidget"
 HOME = os.path.expanduser("~")
@@ -96,6 +98,40 @@ WINDOW_LABELS = [
     ("seven_day_oauth_apps", "주간 앱"),
 ]
 
+PANEL_METHODS = {"codex": "_codex_panel", "claude": "_usage_panel"}
+USAGE_PROVIDERS = tuple(
+    (provider.key, provider.label, PANEL_METHODS.get(provider.key))
+    for provider in PROVIDERS)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def authorized_urlopen(req, timeout):
+    """Keep credentialed requests on their original origin."""
+    return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+
+
+def usage_provider_visible(cfg, provider):
+    hidden = cfg.get("hidden_usage_providers", [])
+    return provider not in hidden if isinstance(hidden, list) else True
+
+
+def toggle_usage_provider(cfg, provider):
+    if provider not in PROVIDER_BY_KEY:
+        return False
+    hidden = cfg.get("hidden_usage_providers", [])
+    hidden = ({p for p in hidden if isinstance(p, str)}
+              if isinstance(hidden, list) else set())
+    if provider in hidden:
+        hidden.remove(provider)
+    else:
+        hidden.add(provider)
+    cfg["hidden_usage_providers"] = sorted(hidden)
+    return True
+
 
 def severity_color(pct):
     if pct is None:
@@ -119,21 +155,35 @@ log = logging.getLogger(APP_NAME)
 
 
 # ---------------------------------------------------------------- 시간 표기
-def reset_phrase(val):
-    """'4시간 46분 후' 처럼 남은 시간으로 표기."""
+def reset_datetime(val):
+    """Return a reset timestamp in the computer's local time zone."""
     if val in (None, ""):
-        return ""
+        return None
     try:
         if isinstance(val, (int, float)):
-            dt = datetime.datetime.fromtimestamp(float(val)).astimezone()
+            return datetime.datetime.fromtimestamp(float(val)).astimezone()
         else:
             s = str(val)
             if s.replace(".", "", 1).isdigit():
-                dt = datetime.datetime.fromtimestamp(float(s)).astimezone()
+                return datetime.datetime.fromtimestamp(float(s)).astimezone()
             else:
-                dt = datetime.datetime.fromisoformat(
+                return datetime.datetime.fromisoformat(
                     s.replace("Z", "+00:00")).astimezone()
-    except (ValueError, OSError, OverflowError):
+    except (ValueError, OSError, OverflowError, TypeError):
+        return None
+
+
+def reset_absolute(val):
+    dt = reset_datetime(val)
+    if dt is None:
+        return ""
+    return f"{dt.year}년 {dt.month}월 {dt.day}일 {dt:%H:%M} 재설정"
+
+
+def reset_phrase(val):
+    """'4시간 46분 후' 처럼 남은 시간으로 표기."""
+    dt = reset_datetime(val)
+    if dt is None:
         return ""
     secs = (dt - datetime.datetime.now().astimezone()).total_seconds()
     if secs <= 0:
@@ -225,7 +275,7 @@ def codex_usage_api():
         if tokens.get("account_id"):
             headers["chatgpt-account-id"] = tokens["account_id"]
         req = urllib.request.Request(CODEX_USAGE_URL, headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with authorized_urlopen(req, timeout=15) as r:
             data = json.loads(r.read().decode("utf-8"))
     except Exception as e:                  # 조회 실패는 전부 폴백 사유
         note = f"{type(e).__name__}"
@@ -410,7 +460,6 @@ OPENCODE_DB_PATH = os.path.join(OPENCODE_DATA_DIR, "opencode.db")
 OPENCODE_AUTH_PATH = os.path.join(OPENCODE_DATA_DIR, "auth.json")
 OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
 OPENCODE_WINDOWS = (("rolling", 300), ("weekly", 10080), ("monthly", 43200))
-OPENCODE_KEEP_SEC = 900             # 조회가 이만큼 연달아 실패하면 값을 내린다
 
 _opencode_note = None               # 마지막 조회 결과 사유 — 바뀔 때만 로그
 
@@ -513,7 +562,7 @@ def opencode_usage_api():
             "Authorization": f"Bearer {key}",
             "Accept": "application/json",
             "User-Agent": f"ai-taskbar-widget/{__version__}"})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with authorized_urlopen(req, timeout=15) as r:
             data = json.loads(r.read().decode("utf-8"))
         usage = (data or {}).get("usage") or {}
         now = time.time()
@@ -533,6 +582,172 @@ def opencode_usage_api():
         log.info("opencode usage api ok: %s",
                  [(w["minutes"], round(w["pct"])) for w in wins])
     return {"windows": wins, "ts": now}
+
+
+# Kimi Code's local server owns the OAuth session and refreshes it itself.
+# Only a loopback request and the server's own local bearer token are used.
+KIMI_HOME = os.environ.get("KIMI_CODE_HOME", os.path.join(HOME, ".kimi-code"))
+KIMI_INSTANCES = os.path.join(KIMI_HOME, "server", "instances")
+KIMI_SERVER_TOKEN = os.path.join(KIMI_HOME, "server.token")
+KIMI_WINDOWS = (("limit5h", 300, "5시간"),
+                ("limit7d", 10080, "주간"),
+                ("monthTotal", 43200, "월간"))
+
+
+COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user"
+_copilot_note = None
+
+
+def _github_cli_token():
+    import shutil
+    import subprocess
+    gh = shutil.which("gh")
+    if not gh:
+        return None
+    try:
+        result = subprocess.run(
+            [gh, "auth", "token"], capture_output=True, timeout=10,
+            creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    token = result.stdout.decode("utf-8", "replace").strip()
+    return token if token and len(token) <= 8192 else None
+
+
+def _finite_number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _copilot_reset(value):
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        try:
+            return datetime.datetime.strptime(value, "%Y-%m-%d").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            return None
+    parsed = reset_datetime(value)
+    return parsed.timestamp() if parsed else None
+
+
+def _copilot_window(item, label, resets_at):
+    if not isinstance(item, dict) or item.get("unlimited") is True:
+        return None
+    entitlement = _finite_number(item.get("entitlement"))
+    remaining = _finite_number(item.get("remaining"))
+    percent = _finite_number(item.get("percent_remaining"))
+    if percent is None and entitlement and remaining is not None:
+        percent = max(0.0, min(100.0, remaining / entitlement * 100))
+    if percent is None:
+        return None
+    if entitlement == 0 and remaining == 0:
+        return None
+    return {"pct": max(0.0, 100.0 - percent), "minutes": None,
+            "label": label, "resets_at": resets_at}
+
+
+def copilot_usage_api():
+    """Read Copilot quotas through the existing GitHub CLI login."""
+    global _copilot_note
+    try:
+        token = _github_cli_token()
+        if not token:
+            return None
+        req = urllib.request.Request(COPILOT_USAGE_URL, headers={
+            "Authorization": f"token {token}",
+            "Accept": "application/json",
+            "User-Agent": f"ai-taskbar-widget/{__version__}",
+            "X-Github-Api-Version": "2025-04-01"})
+        with authorized_urlopen(req, timeout=15) as response:
+            data = json.loads(response.read(262144))
+        if not isinstance(data, dict) or data.get("access_type_sku") in (
+                "no_access", "subscription_ended"):
+            return None
+        snapshots = data.get("quota_snapshots") or {}
+        if not isinstance(snapshots, dict):
+            return None
+        resets_at = _copilot_reset(data.get("quota_reset_date"))
+        windows = [w for w in (
+            _copilot_window(snapshots.get("premium_interactions"),
+                            "프리미엄", resets_at),
+            _copilot_window(snapshots.get("chat"), "채팅", resets_at),
+        ) if w]
+        if not windows:
+            return None
+    except Exception as e:
+        note = (f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError)
+                else type(e).__name__)
+        if note != _copilot_note:
+            _copilot_note = note
+            log.info("copilot usage api unavailable (%s)", note)
+        return None
+    if _copilot_note != "ok":
+        _copilot_note = "ok"
+        log.info("copilot usage api ok: %s",
+                 [(w["label"], round(w["pct"])) for w in windows])
+    return {"windows": windows, "ts": time.time()}
+
+
+def kimi_usage_api():
+    """Read live quota from a running Kimi server; never refresh its login."""
+    try:
+        with open(KIMI_SERVER_TOKEN, encoding="utf-8") as f:
+            token = f.read(4096).strip()
+        if not token:
+            return None
+        paths = [os.path.join(KIMI_INSTANCES, name)
+                 for name in os.listdir(KIMI_INSTANCES) if name.endswith(".json")]
+    except OSError:
+        return None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         _NoRedirect())
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                instance = json.load(f)
+            # Do not send the local token to a remote host or a stale instance.
+            if instance.get("host") not in ("127.0.0.1", "localhost", "::1"):
+                continue
+            port = instance.get("port")
+            if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+                continue
+            heartbeat = float(instance.get("heartbeat_at", 0)) / 1000
+            if not 0 <= time.time() - heartbeat < 120:
+                continue
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/oauth/usage",
+                headers={"Authorization": f"Bearer {token}"})
+            with opener.open(req, timeout=5) as response:
+                data = json.loads(response.read(262144))
+            result = data.get("data") or {}
+            if data.get("code") != 0 or result.get("kind") != "ok":
+                continue
+            quota = (result.get("quota") or {}).get("usages") or {}
+            windows = []
+            for key, minutes, label in KIMI_WINDOWS:
+                item = quota.get(key)
+                if not isinstance(item, dict):
+                    continue
+                ratio = item.get("usedRatio")
+                if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) \
+                        or not math.isfinite(ratio) or ratio < 0:
+                    continue
+                dt = reset_datetime(item.get("resetAt"))
+                windows.append({"pct": min(ratio * 100, 100), "minutes": minutes,
+                                "label": label,
+                                "resets_at": dt.timestamp() if dt else None})
+            if windows:
+                return {"windows": windows, "ts": time.time()}
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            continue
+    return None
 
 
 # 로컬 SKILL.md가 없는 내장 스킬들의 기본 설명 (한국어로 미리 조사해 내장)
@@ -848,7 +1063,7 @@ def get_access_token(force_refresh=False):
             headers={"Content-Type": "application/json", "User-Agent": CLI_UA},
             method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with authorized_urlopen(req, timeout=20) as r:
                 t = json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             body = ""
@@ -924,7 +1139,7 @@ def fetch_usage_api(cfg=None):
         req = urllib.request.Request(
             API_URL, headers={"Authorization": f"Bearer {setup_tok}", **API_HEADERS})
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with authorized_urlopen(req, timeout=20) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -945,7 +1160,7 @@ def fetch_usage_api(cfg=None):
         req = urllib.request.Request(
             API_URL, headers={"Authorization": f"Bearer {token}", **API_HEADERS})
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with authorized_urlopen(req, timeout=20) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             if e.code == 401 and attempt == 0:
@@ -1741,10 +1956,10 @@ class FloatingBar(threading.Thread):
     """
 
     LINES = 3               # 작업표시줄 48px에 12px 줄 3개 + 여백 6px
-    MAX_PANELS = 5          # 업데이트 + 루틴 알림 + Codex·Claude·OC 사용량
+    MAX_PANELS = 2 + len(USAGE_PROVIDERS)  # 업데이트 + 알림 + 사용량 패널
     PANEL_GAP = 20
     ACCENTS = {"claude": "#d97757", "codex": "#45a79a", "notify": "#c58a1a",
-               "update": "#4f86e8", "opencode": "#cf6a8b"}
+               "update": "#4f86e8", "opencode": "#cf6a8b", "kimi": "#1877f2"}
     FONT_PX = -10           # 음수 = 픽셀 지정. 8pt(11px)에서 한 단계만 줄인 값
     PAD = 8                 # 좌우 여백 — 모든 줄의 라벨이 여기서 시작한다
     TICK_MS = 500           # 전체화면 전환을 늦게 알아채지 않도록 짧게 (2초→0.5초)
@@ -1844,6 +2059,9 @@ class FloatingBar(threading.Thread):
         self._last = [None] * (self.LINES * self.MAX_PANELS)
         self._panel_widths = [self._usage_w]
         self._panel_kinds = ["usage"]
+        self._tip_window = None
+        self._tip_key = None
+        self._tip_since = 0.0
         self._details = None
         self._notes = None      # 루틴 알림 목록 창
         self._whats = None      # 업데이트 소식 창
@@ -2433,40 +2651,45 @@ class FloatingBar(threading.Thread):
         """창 하나를 바 한 줄로 — 리셋 지난 값은 지어내지 않고 '리셋 지남'."""
         resets = win.get("resets_at")
         if resets and time.time() >= resets:
-            return (label, "—", " · 리셋 지남", lcolor, accent, tag)
+            return (label, "—", " · 리셋 지남", lcolor, accent, tag, resets)
         t = short_reset(resets)
         return (label, f"{round(self._disp_pct(win['pct']))}%",
                 f" · {t}" if t else "",
-                lcolor, self._value_color(win["pct"]), tag)
+                lcolor, self._value_color(win["pct"]), tag, resets)
 
-    def _opencode_panel(self):
-        """OpenCode Go 사용량 — Codex 패널과 같은 꼴로 5시간 · 주간 · 월간.
-
-        콘솔(opencode.ai)의 세 창과 같은 순서다. 앱명 줄에 5시간 값이
-        붙는 것도 Claude·Codex 패널의 첫 줄과 같다. 앱명은 줄여서 "OC"
-        (2026-11-01 사용자 지시).
-        """
-        snap = self.app.opencode_usage
+    def _registered_panel(self, key):
+        provider = PROVIDER_BY_KEY[key]
+        snap = getattr(self.app, key + "_usage", None)
         if not snap or not snap.get("windows"):
             return None
-        if "opencode" not in self.app.skill_tracker.snapshot()[0]:
+        if provider.requires_running and \
+                key not in self.app.skill_tracker.snapshot()[0]:
             return None
-        accent = self.ACCENTS["opencode"]
         names = {300: "5시간", 10080: "주간", 43200: "월간"}
         lines = []
         for win in snap["windows"][:self.LINES]:
-            name = names[win["minutes"]]
+            minutes = win.get("minutes")
+            name = win.get("label") or names.get(minutes, "사용량")
             if not lines:
-                # 5시간 창이 빠진 응답이면 첫 줄 값이 무슨 창인지 꼬리표로
-                # 밝힌다 — Codex의 주간 하나뿐인 요금제와 같은 처리
-                tag = "" if win["minutes"] == 300 else name
-                lines.append(self._window_row("OC", win, accent,
-                                              accent, tag))
+                tag = "" if minutes == 300 else name
+                lines.append(self._window_row(
+                    provider.bar_label, win, provider.accent,
+                    provider.accent, tag))
             else:
-                lines.append(self._window_row(name, win, None, accent))
+                lines.append(self._window_row(
+                    name, win, None, provider.accent))
         while len(lines) < self.LINES:
             lines.append(("", "", "", None, None, ""))
         return {"width": self._panel_width(lines), "lines": lines}
+
+    def _opencode_panel(self):
+        return self._registered_panel("opencode")
+
+    def _kimi_panel(self):
+        return self._registered_panel("kimi")
+
+    def _copilot_panel(self):
+        return self._registered_panel("copilot")
 
     def _usage_panel(self):
         """예전 사용량 바의 세 줄 — 세션 / 주간(모든 모델) / 모델별."""
@@ -2500,7 +2723,7 @@ class FloatingBar(threading.Thread):
             lines.append((title, f"{round(self._disp_pct(pct))}%",
                           f" · {t}" if t else "",
                           self.ACCENTS["claude"] if idx == 0 else None,
-                          self._value_color(pct), tag))
+                          self._value_color(pct), tag, reset))
         if notice:                              # 마지막 줄을 재발급 안내로
             lines = lines[:self.LINES - 1]
             while len(lines) < self.LINES - 1:
@@ -2530,18 +2753,14 @@ class FloatingBar(threading.Thread):
         if notify:
             panels.append(notify)
             kinds.append("notify")
-        codex = self._codex_panel()
-        if codex:
-            panels.append(codex)
-            kinds.append("usage")
-        usage = self._usage_panel()
-        if usage:
-            panels.append(usage)
-            kinds.append("usage")
-        opencode = self._opencode_panel()
-        if opencode:
-            panels.append(opencode)
-            kinds.append("usage")
+        for provider, _, method in USAGE_PROVIDERS:
+            if not usage_provider_visible(self.app.cfg, provider):
+                continue
+            panel = (getattr(self, method)() if method
+                     else self._registered_panel(provider))
+            if panel:
+                panels.append(panel)
+                kinds.append("usage")
         # 클릭한 자리가 어느 패널인지 판정할 때 쓴다 (_panel_kind_at)
         self._panel_kinds = kinds[:self.MAX_PANELS]
         return panels[:self.MAX_PANELS]
@@ -3556,8 +3775,8 @@ class FloatingBar(threading.Thread):
         for panel_idx, panel in enumerate(panels):
             lines = panel["lines"]
             cols = self._columns(lines, base)
-            for row_idx, (label, value, when, lcolor, vcolor, tag) in \
-                    enumerate(lines):
+            for row_idx, row in enumerate(lines):
+                label, value, when, lcolor, vcolor, tag = row[:6]
                 flat_idx = panel_idx * self.LINES + row_idx
                 self._set_line(flat_idx, label, value, when,
                                vcolor or self._pal["value"], cols, base,
@@ -3574,6 +3793,7 @@ class FloatingBar(threading.Thread):
             self._poll_translation()
         self._show(True)
         self._apply_lock()
+        self._update_reset_tip(panels)
         # 동기화 스레드가 떠 볼 자리 — 표시 뒤에 읽는다(숨은 Tk 창은 옛 좌표를
         # 돌려준다). 캡처 오버레이 중에는 어두워진 화면을 배경으로 삼지 않게
         # 비워 둔다
@@ -3581,6 +3801,71 @@ class FloatingBar(threading.Thread):
             self.root.winfo_x(), self.root.winfo_y(), self._fix_w, self._fix_h)
         if self._ticks % self.CAMO_EVERY == 0:
             self._health_check()
+
+    def _hide_reset_tip(self):
+        if getattr(self, "_tip_window", None) is not None:
+            try:
+                self._tip_window.destroy()
+            except Exception:
+                pass
+        self._tip_window = None
+        self._tip_key = None
+        self._tip_since = 0.0
+
+    def _update_reset_tip(self, panels):
+        """Poll the pointer so hover also works when the bar is click-through."""
+        point = ctypes.wintypes.POINT()
+        if not ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+            self._hide_reset_tip()
+            return
+        x = point.x - self.root.winfo_rootx()
+        y = point.y - self.root.winfo_rooty()
+        row_idx = y * self.LINES // self._fix_h if 0 <= y < self._fix_h else -1
+        base = 0
+        selected = None
+        for panel_idx, (panel, width) in enumerate(zip(panels, self._panel_widths)):
+            if base <= x < base + width and 0 <= row_idx < self.LINES:
+                row = panel["lines"][row_idx]
+                if len(row) > 6 and reset_absolute(row[6]):
+                    selected = (panel_idx, row_idx, row[6])
+                break
+            base += width + self.PANEL_GAP
+        if selected is None:
+            self._hide_reset_tip()
+            return
+        if selected != self._tip_key:
+            self._hide_reset_tip()
+            self._tip_key = selected
+            self._tip_since = time.monotonic()
+            return
+        if self._tip_window is None and time.monotonic() - self._tip_since >= 0.45:
+            self._show_reset_tip(reset_absolute(selected[2]), point.x)
+
+    def _show_reset_tip(self, text, pointer_x):
+        import tkinter as tk
+        tip = self._tip_window = tk.Toplevel(self.root)
+        tip.withdraw()
+        tip.overrideredirect(True)
+        label = tk.Label(tip, text=text, font=("맑은 고딕", 10),
+                         bg="#ffffe1", fg="#202020", bd=1, relief="solid",
+                         padx=8, pady=5)
+        label.pack()
+        tip.update_idletasks()
+        u = ctypes.windll.user32
+        width, height = tip.winfo_reqwidth(), tip.winfo_reqheight()
+        left, top = u.GetSystemMetrics(76), u.GetSystemMetrics(77)
+        right = left + u.GetSystemMetrics(78)
+        x = max(left, min(pointer_x - width // 2, right - width))
+        y = self.root.winfo_rooty() - height - self._px(6)
+        if y < top:
+            y = self.root.winfo_rooty() + self._fix_h + self._px(6)
+        tip.geometry(f"{width}x{height}{x:+d}{y:+d}")
+        hwnd = u.GetParent(tip.winfo_id()) or tip.winfo_id()
+        style = u.GetWindowLongW(hwnd, -20)
+        u.SetWindowLongW(hwnd, -20, style | 0x80 | 0x20 | 0x08000000)
+        tip.deiconify()
+        u.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-1), x, y,
+                       0, 0, 0x0051)  # TOPMOST, NOSIZE, NOACTIVATE, SHOWWINDOW
 
     def _columns(self, lines, base=0):
         """세 줄이 같은 열에 서도록 (값 오른쪽끝 x, 시간 시작 x)를 구한다."""
@@ -3757,6 +4042,8 @@ class FloatingBar(threading.Thread):
 
     def _show(self, on):
         """상태가 바뀔 때만 표시/숨김 — 매 틱 재표시로 인한 깜빡임 방지."""
+        if not on:
+            self._hide_reset_tip()
         if on and not self._shown:
             if not self._mapped:
                 self._deiconify_in_place()  # Tk 상태를 normal로 만드는 건 한 번만
@@ -3812,6 +4099,8 @@ class TrayApp:
         self.skill_tracker = TrackerService()
         self.codex_usage = None         # 워커가 쓰고 Tk 틱이 읽는다
         self.opencode_usage = None      # 〃
+        self.kimi_usage = None
+        self.copilot_usage = None
         self.notifications = NotificationService()
         self.notes_requested = threading.Event()
         self.details_requested = threading.Event()
@@ -4404,7 +4693,7 @@ class TrayApp:
     def _skill_loop(self):
         first = True
         ticks = 0
-        opencode_seen = False
+        provider_seen = {}
         while not self.stop_evt.is_set():
             try:
                 self.skill_tracker.refresh(force=first)
@@ -4431,17 +4720,24 @@ class TrayApp:
                                                    or codex_rate_snapshot())
                 except Exception:
                     log.exception("codex usage scan failed")
-            # OpenCode는 폴백 기록이 없어서, 켜지는 순간 바로 한 번 조회해야
-            # 패널이 최대 1분 늦게 뜨지 않는다
-            running = "opencode" in self.skill_tracker.snapshot()[0]
-            if running and (not opencode_seen or ticks % 30 == 0):
-                snap = opencode_usage_api()
-                last = self.opencode_usage
-                # 일시적인 조회 실패로 패널이 깜빡이지 않게 잠시 직전 값을 둔다
-                if snap or not last or \
-                        time.time() - last["ts"] > OPENCODE_KEEP_SEC:
-                    self.opencode_usage = snap
-            opencode_seen = running
+            clients = self.skill_tracker.snapshot()[0]
+            for provider in PROVIDERS:
+                if not provider.reader:
+                    continue
+                key = provider.key
+                fetch = globals()[provider.reader]
+                available = not provider.requires_running or key in clients
+                if available and (not provider_seen.get(key) or ticks % 30 == 0):
+                    try:
+                        snap = fetch()
+                        attr = key + "_usage"
+                        last = getattr(self, attr)
+                        if snap or not last or \
+                                time.time() - last["ts"] > provider.keep_seconds:
+                            setattr(self, attr, snap)
+                    except Exception:
+                        log.exception("%s usage scan failed", key)
+                provider_seen[key] = available
             first = False
             ticks += 1
             self.stop_evt.wait(2)
@@ -4495,6 +4791,15 @@ class TrayApp:
         if self.auth_notice:
             auth = [pystray.MenuItem("재로그인 (터미널 열기)",
                                      lambda i, it: self.q.put(("relogin",)))]
+        def provider_item(provider, label):
+            def toggle(icon, item):
+                self.q.put(("provider_visible", provider))
+            def checked(item):
+                return usage_provider_visible(self.cfg, provider)
+            return pystray.MenuItem(label, toggle, checked=checked)
+
+        providers = pystray.Menu(*(provider_item(provider, label)
+                                   for provider, label, _ in USAGE_PROVIDERS))
         # 유형별로 실선 구분: 사용량 정보 / 창 열기 / 동작 / 설정 토글 /
         # 이력·진단 / 종료 — 한 덩어리로 붙어 있어 찾기 어렵다는 신고가 있었다
         return pystray.Menu(
@@ -4516,6 +4821,7 @@ class TrayApp:
             pystray.MenuItem("플로팅 바 표시",
                              lambda i, it: self.q.put(("bar",)),
                              checked=lambda it: self.cfg.get("bar_visible", True)),
+            pystray.MenuItem("AI 표시 설정", providers),
             pystray.MenuItem("바 위치 잠금 (클릭 통과)",
                              lambda i, it: self.q.put(("lock",)),
                              checked=lambda it: bool(self.cfg.get("bar_locked"))),
@@ -4687,6 +4993,11 @@ class TrayApp:
                 self.cfg["bar_visible"] = not self.cfg.get("bar_visible", True)
                 save_config(self.cfg)
                 self._refresh_tray()
+            elif kind == "provider_visible":
+                provider = msg[1]
+                if toggle_usage_provider(self.cfg, provider):
+                    save_config(self.cfg)
+                    self._refresh_tray()
             elif kind == "details":
                 self.details_requested.set()
             elif kind == "alerts":

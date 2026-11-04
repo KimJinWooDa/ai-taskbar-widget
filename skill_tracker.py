@@ -32,6 +32,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from usage_providers import PROVIDER_BY_KEY, RUNNING_CLIENT_ORDER
+
 log = logging.getLogger(__name__)
 
 
@@ -75,12 +77,11 @@ class _PE32W(ctypes.Structure):
 
 
 def running_clients() -> tuple[str, ...]:
-    """Return active supported clients using cheap process-name inspection."""
+    """Return active registered clients using cheap process-name inspection."""
     override = os.environ.get("SKILL_WIDGET_CLIENTS")
     if override:
         requested = [x.strip().lower() for x in override.split(",")]
-        return tuple(x for x in ("claude", "codex", "opencode")
-                     if x in requested)
+        return tuple(x for x in RUNNING_CLIENT_ORDER if x in requested)
     names: set[str] = set()
     try:
         kernel = ctypes.windll.kernel32
@@ -98,17 +99,9 @@ def running_clients() -> tuple[str, ...]:
             kernel.CloseHandle(snap)
     except Exception:
         return ()
-    clients = []
-    if "claude.exe" in names:
-        clients.append("claude")
-    # Exact match avoids Codex command runners and code-mode helper processes.
-    if "codex.exe" in names:
-        clients.append("codex")
-    # The desktop app runs OpenCode.exe + opencode-cli.exe; the terminal
-    # build is opencode.exe.
-    if "opencode.exe" in names or "opencode-cli.exe" in names:
-        clients.append("opencode")
-    return tuple(clients)
+    return tuple(
+        key for key in RUNNING_CLIENT_ORDER
+        if any(name in names for name in PROVIDER_BY_KEY[key].process_names))
 
 
 _SCHEMA = """

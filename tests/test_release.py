@@ -139,6 +139,11 @@ CHANGELOG = """# 패치 이력
 
 
 class ChangelogTests(unittest.TestCase):
+    def test_code_version_matches_the_latest_changelog_entry(self):
+        text = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertEqual(widget.changelog_entries(text)[0]["v"],
+                         widget.__version__)
+
     def test_entries_join_wrapped_lines(self):
         entries = widget.changelog_entries(CHANGELOG)
         self.assertEqual([e["v"] for e in entries],

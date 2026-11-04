@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="docs/hero.svg" alt="AI Taskbar Widget — Claude·Codex 사용량과 루틴 알림을 작업표시줄 한 줄로, 스킬 활동은 팝업으로">
+<img src="docs/hero.svg" alt="AI Taskbar Widget — 여러 AI 사용량과 루틴 알림을 작업표시줄 한 줄로, 스킬 활동은 팝업으로">
 
 <br>
 
 [![Platform](https://img.shields.io/badge/Windows%2010%2F11-0078d4?style=flat-square)](#설치)
 [![Runtime](https://img.shields.io/badge/Standalone_EXE-no_Python-2ea043?style=flat-square)](#설치)
-[![Version](https://img.shields.io/badge/version-v3.18.5-d97757?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.20.0-d97757?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-6e7681?style=flat-square)](LICENSE)
 
 **[설치](#설치)** · **[업데이트 알림](#업데이트-알림)** · **[화면 구성](#화면-구성)** · **[루틴 알림](#루틴-알림)** · **[스킬 집계](#스킬-집계)** · **[개인정보](#네트워크와-개인정보)** · **[패치 이력](CHANGELOG.md)**
@@ -99,7 +99,15 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 | **Claude 사용량** | 항상 | 세션·주간·모델별 잔량과 리셋 시각 |
 | **Codex 사용량** | Codex 실행 중일 때만 | 계정에 있는 창(일간·주간)만, 보통 한 줄 |
 | **OpenCode 사용량** (`OC`) | OpenCode 실행 중 + Go 구독 연결 시 | Claude 오른쪽에 5시간·주간·월간, 콘솔과 같은 값 |
+| **Kimi Code 사용량** | Kimi Code 실행 및 로그인 중 | 계정에서 제공하는 5시간·주간·월간 사용량 |
+| **Copilot 사용량** | GitHub CLI 로그인 + Copilot 한도 제공 시 | 계정이 제공하는 프리미엄·채팅 사용량 |
 | **루틴 알림** | 안 읽은 알림이 있을 때만 | 안 읽은 결과 건수 |
+
+사용량 줄에 마우스를 올리면 현지 시간으로 재설정 날짜와 시각이 표시됩니다.
+트레이 메뉴의 `AI 표시 설정`에서 각 AI의 바 표시를 켜거나 끌 수 있습니다.
+지원하는 제공자는 실행·로그인 변화를 주기적으로 찾아 자동으로 표시합니다.
+다만 서비스마다 조회 방식이 달라 **연동 어댑터가 없는 새 앱의 한도까지 알아서
+추정하지는 않습니다.** 새 어댑터는 제공자 등록부와 전용 조회 함수로 추가합니다.
 
 > [!TIP]
 > 퍼센트 기본은 **"쓴 비율"**(0%에서 시작) — Codex 앱의 "남은 100%"가 위젯에선
@@ -120,6 +128,13 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
   이 값은 과거 기록이라 실제와 다를 수 있습니다.
 - OpenCode 값은 OpenCode에 저장된 로그인(opencode.db)으로 Go 구독 사용량을
   조회합니다. 폴백이 없어서 OpenCode에서 Go를 연결하지 않았으면 패널도 없습니다.
+- Kimi Code 값은 실행 중인 Kimi Code의 로컬 서버에 요청합니다. Kimi의 로그인
+  갱신은 Kimi Code가 처리하며, 계정에 없는 사용량 창은 표시하지 않습니다.
+- Copilot 값은 기존 GitHub CLI(`gh`) 로그인으로 `api.github.com`의
+  `copilot_internal/user`를 조회합니다. 첫 당사자 Copilot 클라이언트가 쓰는
+  경로이지만 공개 안정 API는 아니므로 GitHub가 바꾸면 조회만 중단될 수
+  있습니다. 권한 없음·무제한·자리 표시자는 백분율로 바꾸지 않습니다.
+  `gh`가 없거나 Copilot 한도가 없으면 패널도 없습니다.
 - 스킬 활동은 바에 표시하지 않습니다 → [스킬 집계](#스킬-집계)
 
 </details>
@@ -215,6 +230,8 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude\scheduled-tas
 | Claude 토큰 갱신 | `platform.claude.com` | 만료된 로그인 토큰 갱신 |
 | Codex 사용량 조회 | `chatgpt.com` | auth.json 토큰으로 잔량만 읽기 |
 | OpenCode 사용량 조회 | `opencode.ai` | OpenCode 로그인 토큰으로 Go 잔량만 읽기 |
+| Kimi Code 사용량 조회 | Kimi Code 로컬 서버 (`127.0.0.1`) | 실행 중인 Kimi Code가 계정의 사용량을 조회 |
+| Copilot 사용량 조회 | `api.github.com` | 기존 GitHub CLI 로그인으로 Copilot 한도만 읽기 |
 | 업데이트 확인 (6시간마다) | `api.github.com` | 최신 릴리스 버전·패치노트만 읽기 |
 | 업데이트 설치 (자동, 끌 수 있음) · `install.cmd` | `github.com` | 릴리스의 새 EXE 다운로드 |
 | 업데이트 확인 (소스 실행일 때만) | `raw.githubusercontent.com` | CHANGELOG.md 읽기 |
@@ -237,7 +254,8 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude\scheduled-tas
 - `장수 토큰 등록`으로 넣은 토큰은 `config.json`에 평문이 아니라 Windows
   계정에 묶인 DPAPI로 암호화해 저장합니다.
 - 루틴 알림 로그는 읽기만 — 쓰거나 지우지 않고, 어디로도 보내지 않습니다.
-- 사용량 조회에 쓰는 토큰은 저장하거나 다른 곳으로 전송하지 않습니다.
+- 사용량 조회에 쓰는 토큰은 위젯이 따로 저장하지 않습니다. 조회는 표에 적힌
+  주소로만 전송하며, 로그인이 필요한 요청은 다른 주소의 리다이렉트를 거부합니다.
 
 </details>
 
@@ -252,8 +270,8 @@ python -m unittest discover -s tests -v      # 테스트 (릴리스 워크플로
 ```
 
 배포는 `__version__`·CHANGELOG 갱신 → 커밋 → `v*` 태그 푸시로 끝납니다 —
-GitHub Actions가 테스트·빌드 후 릴리스에 EXE를 붙이고, 사용자 위젯이 6시간
-안에 받아 갑니다.
+GitHub Actions가 태그·코드·최신 패치노트의 버전 일치와 테스트를 확인하고
+빌드한 뒤 릴리스에 EXE를 붙입니다. 사용자 위젯은 6시간 안에 받아 갑니다.
 
 ## 크레딧
 
@@ -261,7 +279,9 @@ GitHub Actions가 테스트·빌드 후 릴리스에 EXE를 붙이고, 사용자
 [SkillsBar](https://github.com/amandeepmittal/skillsbar) ·
 [claude-skills-management](https://github.com/hardness1020/claude-skills-management) ·
 [Claude Code hooks](https://code.claude.com/docs/en/hooks) ·
-[Codex hooks](https://learn.chatgpt.com/docs/hooks)
+[Codex hooks](https://learn.chatgpt.com/docs/hooks) ·
+[Kimi Code 사용량](https://www.kimi.com/code/docs/en/kimi-code/membership.html) ·
+[OpenCode Go](https://opencode.ai/docs/go/)
 
 <sub>기존 `claude-taskbar-widget`의 작업표시줄 결합·배경 위장·전체화면 처리
 코드를 그대로 보존해 확장했습니다.</sub>
