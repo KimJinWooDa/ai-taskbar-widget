@@ -6,7 +6,7 @@
 
 [![Platform](https://img.shields.io/badge/Windows%2010%2F11-0078d4?style=flat-square)](#설치)
 [![Runtime](https://img.shields.io/badge/Standalone_EXE-no_Python-2ea043?style=flat-square)](#설치)
-[![Version](https://img.shields.io/badge/version-v3.20.0-d97757?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.20.1-d97757?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-6e7681?style=flat-square)](LICENSE)
 
 **[설치](#설치)** · **[업데이트 알림](#업데이트-알림)** · **[화면 구성](#화면-구성)** · **[루틴 알림](#루틴-알림)** · **[스킬 집계](#스킬-집계)** · **[개인정보](#네트워크와-개인정보)** · **[패치 이력](CHANGELOG.md)**
@@ -72,8 +72,8 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 - 재시작 직후 바 왼쪽에 파란 **'업데이트' 패널**이 뜹니다. 누르면 이전
   버전부터 지금까지의 패치노트가 열리고(오프라인에서도 — 패치노트가 EXE에
   들어 있음), 우클릭하면 그냥 닫힙니다. 안 눌러도 3일 뒤 내려갑니다.
-  `바 위치 잠금`으로 클릭이 통과하는 바라면 패널과 알림이 트레이 메뉴
-  `업데이트 소식 보기`를 가리킵니다.
+  `바 위치 잠금`으로 다른 패널이 클릭 통과 상태여도 업데이트 패널은
+  직접 눌러서 확인할 수 있습니다.
 - 트레이 메뉴 `새 버전 자동 설치`를 끄면 설치 전에 패널이 먼저 뜹니다 —
   건너뛴 버전들의 패치노트를 모두 보고 **`지금 설치`** 한 번으로 끝납니다.
 - 설치가 실패하면 이유와 **`다시 시도`** 버튼이 나오고, 그래도 안 되면
@@ -104,8 +104,9 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 | **루틴 알림** | 안 읽은 알림이 있을 때만 | 안 읽은 결과 건수 |
 
 사용량 줄에 마우스를 올리면 현지 시간으로 재설정 날짜와 시각이 표시됩니다.
-트레이 메뉴의 `AI 표시 설정`에서 각 AI의 바 표시를 켜거나 끌 수 있습니다.
-지원하는 제공자는 실행·로그인 변화를 주기적으로 찾아 자동으로 표시합니다.
+트레이 메뉴의 `AI 표시 설정`에는 실행 파일·설정·로그인이 확인되는 AI만
+나타나며, 각 AI의 바 표시를 켜거나 끌 수 있습니다. Copilot은 실제 사용 가능한
+한도가 확인될 때만 메뉴에 넣습니다. 설치·로그인 변화는 주기적으로 반영합니다.
 다만 서비스마다 조회 방식이 달라 **연동 어댑터가 없는 새 앱의 한도까지 알아서
 추정하지는 않습니다.** 새 어댑터는 제공자 등록부와 전용 조회 함수로 추가합니다.
 

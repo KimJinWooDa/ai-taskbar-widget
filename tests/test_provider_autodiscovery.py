@@ -117,6 +117,9 @@ class ProviderRegistryTests(unittest.TestCase):
                 snapshot=lambda: ((),)),
             codex_usage=None, opencode_usage=None,
             kimi_usage=None, copilot_usage=None)
+        for name in ("_visible_usage_providers", "_provider_menu_visible"):
+            setattr(app, name,
+                    types.MethodType(getattr(widget.TrayApp, name), app))
         app.stop_evt.is_set.side_effect = [False, True]
         snap = {"windows": [{"pct": 25, "label": "프리미엄",
                              "minutes": None, "resets_at": None}],
@@ -151,6 +154,29 @@ class ProviderRegistryTests(unittest.TestCase):
         self.assertEqual(names(), ["Claude"])
         widget.toggle_usage_provider(bar.app.cfg, "copilot")
         self.assertEqual(names(), ["Claude", "Copilot"])
+
+    def test_menu_lists_only_detected_providers(self):
+        app = object.__new__(widget.TrayApp)
+        app.skill_tracker = types.SimpleNamespace(
+            snapshot=lambda: (("codex", "kimi"),))
+        app.rows = []
+        app.copilot_usage = None
+        with mock.patch.object(widget, "provider_installed",
+                               side_effect=lambda key: key == "claude"):
+            self.assertEqual(
+                [entry[0] for entry in app._visible_usage_providers()],
+                ["codex", "claude", "kimi"])
+            app.copilot_usage = {"windows": [{"pct": 25}]}
+            self.assertEqual(
+                [entry[0] for entry in app._visible_usage_providers()],
+                ["codex", "claude", "kimi", "copilot"])
+
+    def test_installation_probe_stays_local(self):
+        with mock.patch("shutil.which", return_value=None), \
+                mock.patch.object(widget.os.path, "exists",
+                                  side_effect=lambda path: path == widget.CRED_PATH):
+            self.assertTrue(widget.provider_installed("claude"))
+            self.assertFalse(widget.provider_installed("codex"))
 
 
 if __name__ == "__main__":

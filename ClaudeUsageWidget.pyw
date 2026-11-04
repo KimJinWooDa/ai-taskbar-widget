@@ -34,7 +34,7 @@ from notifications import (NotificationService, LOG_PATH as NOTIFY_LOG,
                            ago as notify_ago, run_target as notify_run_target)
 from usage_providers import PROVIDERS, PROVIDER_BY_KEY
 
-__version__ = "3.20.0"
+__version__ = "3.20.1"
 
 APP_NAME = "ClaudeUsageWidget"
 HOME = os.path.expanduser("~")
@@ -748,6 +748,25 @@ def kimi_usage_api():
         except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             continue
     return None
+
+
+def provider_installed(key):
+    """Check local installation or login artifacts without network access."""
+    import shutil
+    commands = {
+        "claude": ("claude",),
+        "codex": ("codex",),
+        "opencode": ("opencode", "opencode-cli"),
+        "kimi": ("kimi",),
+    }
+    markers = {
+        "claude": (CRED_PATH,),
+        "codex": (CODEX_AUTH_PATH, CODEX_SESS_DIR),
+        "opencode": (OPENCODE_DB_PATH, OPENCODE_AUTH_PATH),
+        "kimi": (KIMI_HOME,),
+    }
+    return (any(shutil.which(command) for command in commands.get(key, ()))
+            or any(os.path.exists(path) for path in markers.get(key, ())))
 
 
 # 로컬 SKILL.md가 없는 내장 스킬들의 기본 설명 (한국어로 미리 조사해 내장)
@@ -2098,11 +2117,10 @@ class FloatingBar(threading.Thread):
                                       font=self._font_small,
                                       fill=self._pal["time"]))
                       for _ in range(self.MAX_PANELS) for y in self._ys]
-        for w in (root, cv):
-            w.bind("<Button-1>", self._press)
-            w.bind("<B1-Motion>", self._drag)
-            w.bind("<ButtonRelease-1>", self._save_pos)
-            w.bind("<Button-3>", self._hide_click)
+        cv.bind("<Button-1>", self._press)
+        cv.bind("<B1-Motion>", self._drag)
+        cv.bind("<ButtonRelease-1>", self._save_pos)
+        cv.bind("<Button-3>", self._hide_click)
         self._place_initial()
         self._adopt_by_taskbar()
         root.update_idletasks()  # 이걸 해야 최상위 창이 생긴다(그전엔 GetParent=0)
@@ -2388,7 +2406,7 @@ class FloatingBar(threading.Thread):
         return pct
 
     def _apply_lock(self):
-        """잠금이면 클릭 통과(WS_EX_TRANSPARENT), 아니면 해제.
+        """잠금이면 클릭 통과(WS_EX_TRANSPARENT), 업데이트 패널은 예외.
 
         Alt-Tab 제외(TOOLWINDOW)와 활성화 금지(NOACTIVATE)는 항상 건다.
         NOACTIVATE가 없으면 숨었다 다시 나올 때 바가 포그라운드를 빼앗는다
@@ -2396,7 +2414,8 @@ class FloatingBar(threading.Thread):
         그러면 전체화면 영상이 전면에서 밀려나 Windows가 전체화면 모드를
         끝내고 작업표시줄을 영상 위로 다시 올린다.
         """
-        locked = bool(self.app.cfg.get("bar_locked"))
+        locked = bool(self.app.cfg.get("bar_locked")) and \
+            self._update_mode() is None
         try:
             u = ctypes.windll.user32
             hwnd = u.GetParent(self.root.winfo_id()) or self.root.winfo_id()
@@ -2475,56 +2494,66 @@ class FloatingBar(threading.Thread):
         return int(right) - self._fix_w, int(y)
 
     def _press(self, e):
-        if self.app.cfg.get("bar_locked"):
-            return
+        if self.app.cfg.get("bar_locked") and self._update_mode() is None:
+            return "break"
         self._dx = e.x_root - self.root.winfo_x()
         self._dy = e.y_root - self.root.winfo_y()
         self._press_xy = (e.x_root, e.y_root)
         self._dragged = False
+        return "break"
 
     def _drag(self, e):
         if self.app.cfg.get("bar_locked") or not hasattr(self, "_dx"):
-            return
+            return "break"
         if abs(e.x_root - self._press_xy[0]) + abs(e.y_root - self._press_xy[1]) < 4:
-            return
+            return "break"
         self._dragged = True
         self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+        return "break"
 
     def _save_pos(self, e):
-        if self.app.cfg.get("bar_locked") or not hasattr(self, "_dx"):
-            return
+        if not hasattr(self, "_dx"):
+            return "break"
         if not self._dragged:
             # 알림 패널은 알림 목록, 업데이트 패널은 업데이트 소식, 그 밖은
-            # 기존대로 스킬 내역
+            # 기존 대로 스킬 내역. 잠금 중에는 업데이트만 직접 누를 수 있다.
             kind = self._panel_kind_at(e.x_root - self.root.winfo_x())
+            if self.app.cfg.get("bar_locked") and kind != "update":
+                return "break"
             if kind == "notify":
                 self._toggle_notifications()
             elif kind == "update":
                 self._toggle_whats_new()
             else:
                 self._toggle_details()
-            return
+            return "break"
+        if self.app.cfg.get("bar_locked"):
+            return "break"
         self.app.cfg["bar_right"] = self.root.winfo_x() + self._fix_w
         self.app.cfg["bar_y"] = self.root.winfo_y()
         save_config(self.app.cfg)
         self._match_background(force=True)  # 옮긴 자리의 배경으로 다시 위장
+        return "break"
 
     def _hide_click(self, e):
         # 알림 패널 위에서의 우클릭은 "확인했다" — 목록을 열지 않고 그 자리에서
         # 읽음 처리하고, 다음 틱에 패널이 사라진다. 창을 여닫는 수고 없이 끄는
         # 길이 없어서 알림이 계속 남아 있다는 신고가 있었다.
         kind = self._panel_kind_at(e.x_root - self.root.winfo_x())
+        if self.app.cfg.get("bar_locked") and kind != "update":
+            return "break"
         if kind == "notify":
             self.app.notifications.mark_all_read()
             log.info("alerts marked read (right-click)")
-            return
+            return "break"
         if kind == "update":            # 같은 규칙 — 우클릭은 "봤다"
             self.app.mark_whats_new_seen(self._update_mode())
             log.info("update panel dismissed (right-click)")
-            return
+            return "break"
         self.app.cfg["bar_visible"] = False
         save_config(self.app.cfg)
         self._show(False)
+        return "break"
 
     def _update_mode(self):
         """바의 업데이트 패널이 알리는 것 — 'available' · 'installed' · None.
@@ -2552,8 +2581,8 @@ class FloatingBar(threading.Thread):
         if mode is None:
             return None
         accent = self.ACCENTS["update"]
-        # 잠긴 바는 클릭이 통과한다 — 누르라는 안내 대신 트레이 메뉴를 가리킨다
-        press = "트레이 메뉴에서" if self.app.cfg.get("bar_locked") else "눌러서"
+        # 업데이트 패널은 잠금 중에도 눌러서 연다 — 누르라는 직접 패치노트를 연다
+        press = "눌러서"
         if mode == "available":
             ver = self.app.update_info[0]
             head = self.app.range_headline(_ver_tuple(__version__),
@@ -4215,8 +4244,8 @@ class TrayApp:
         self._refresh_autostart()
 
     def where_to_look(self):
-        """토스트가 가리킬 곳 — 잠긴 바는 클릭이 통과하므로 트레이 메뉴를 댄다."""
-        if self.cfg.get("bar_locked") or not self.cfg.get("bar_visible", True):
+        """토스트가 가리킬 곳 — 바가 숨겨져 있으면 트레이 메뉴를 댄다."""
+        if not self.cfg.get("bar_visible", True):
             return "트레이 메뉴 '업데이트 소식 보기'에서"
         return "바의 '업데이트' 패널을 누르면"
 
@@ -4694,6 +4723,7 @@ class TrayApp:
         first = True
         ticks = 0
         provider_seen = {}
+        provider_menu_seen = None
         while not self.stop_evt.is_set():
             try:
                 self.skill_tracker.refresh(force=first)
@@ -4738,6 +4768,12 @@ class TrayApp:
                     except Exception:
                         log.exception("%s usage scan failed", key)
                 provider_seen[key] = available
+            menu_providers = tuple(
+                entry[0] for entry in self._visible_usage_providers())
+            if provider_menu_seen is not None and \
+                    menu_providers != provider_menu_seen:
+                self.q.put(("menu",))
+            provider_menu_seen = menu_providers
             first = False
             ticks += 1
             self.stop_evt.wait(2)
@@ -4767,6 +4803,22 @@ class TrayApp:
             items.append(pystray.MenuItem(self.status or "데이터 없음",
                                           None, enabled=False))
         return items
+
+    def _provider_menu_visible(self, key, clients):
+        if key == "copilot":
+            snap = getattr(self, "copilot_usage", None)
+            return bool(snap and snap.get("windows"))
+        if key in clients:
+            return True
+        if key == "claude" and getattr(self, "rows", None):
+            return True
+        return provider_installed(key)
+
+    def _visible_usage_providers(self):
+        tracker = getattr(self, "skill_tracker", None)
+        clients = tracker.snapshot()[0] if tracker else ()
+        return tuple(entry for entry in USAGE_PROVIDERS
+                     if self._provider_menu_visible(entry[0], clients))
 
     def _build_menu(self):
         import pystray
@@ -4798,8 +4850,13 @@ class TrayApp:
                 return usage_provider_visible(self.cfg, provider)
             return pystray.MenuItem(label, toggle, checked=checked)
 
-        providers = pystray.Menu(*(provider_item(provider, label)
-                                   for provider, label, _ in USAGE_PROVIDERS))
+        entries = self._visible_usage_providers()
+        items = [provider_item(provider, label)
+                 for provider, label, _ in entries]
+        if not items:
+            items = [pystray.MenuItem("설치·로그인된 AI 없음", None,
+                                      enabled=False)]
+        providers = pystray.Menu(*items)
         # 유형별로 실선 구분: 사용량 정보 / 창 열기 / 동작 / 설정 토글 /
         # 이력·진단 / 종료 — 한 덩어리로 붙어 있어 찾기 어렵다는 신고가 있었다
         return pystray.Menu(
