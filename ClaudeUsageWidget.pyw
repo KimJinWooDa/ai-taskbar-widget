@@ -34,7 +34,7 @@ from notifications import (NotificationService, LOG_PATH as NOTIFY_LOG,
                            ago as notify_ago, run_target as notify_run_target)
 from usage_providers import PROVIDERS, PROVIDER_BY_KEY
 
-__version__ = "3.21.0"
+__version__ = "3.21.1"
 
 APP_NAME = "ClaudeUsageWidget"
 HOME = os.path.expanduser("~")
@@ -1965,16 +1965,61 @@ def _snip_overlay():
     return hit
 
 
+def _click_through(hwnd):
+    """클릭이 통과하는 투명 오버레이인가 — 화면을 덮어도 전체화면 앱이 아니다.
+
+    Claude 데스크톱 앱이 화면 전체에 띄우는 투명 창이 전면이 되면 Windows가
+    작업표시줄 topmost를 떼서, 작업표시줄은 그대로 보이는데 바만 숨었다
+    (2026-12-03 로그: tray_top=False fs_fg=True fg=claude.exe, 확장 스타일
+    WS_EX_TRANSPARENT|WS_EX_LAYERED).
+    """
+    try:
+        ex = ctypes.windll.user32.GetWindowLongW(ctypes.c_void_p(hwnd), -20)
+        return ex & 0x80020 == 0x80020      # WS_EX_LAYERED | WS_EX_TRANSPARENT
+    except Exception:
+        return False
+
+
+def _overlay_foreground():
+    """전면 창이 클릭 통과 오버레이인가."""
+    try:
+        fg, _ = _foreground_pair()
+        return bool(fg) and _click_through(fg)
+    except Exception:
+        return False
+
+
+def _under_overlay():
+    """화면 한가운데를 실제로 차지한 최상위 창 — 클릭 통과 창은 건너뛴다.
+
+    WindowFromPoint는 마우스가 닿는 창을 돌려주므로, 클릭이 통과하는 오버레이
+    대신 그 밑의 창이 나온다.
+    """
+    u = ctypes.windll.user32
+    u.WindowFromPoint.argtypes = [ctypes.wintypes.POINT]
+    u.WindowFromPoint.restype = ctypes.c_void_p
+    u.GetAncestor.restype = ctypes.c_void_p
+    h = u.WindowFromPoint(ctypes.wintypes.POINT(u.GetSystemMetrics(0) // 2,
+                                                u.GetSystemMetrics(1) // 2))
+    return (u.GetAncestor(ctypes.c_void_p(h), 2) or h) if h else None
+
+
 def _fullscreen_foreground():
     """전면 창이 화면을 통째로 덮는가 — 바탕화면 같은 셸 창은 제외.
 
     테두리 없는 최대화 창은 작업표시줄 높이만큼 모자라 여기 안 걸린다.
+    클릭 통과 오버레이가 전면이면 그 밑의 창으로 판정한다 — 게임 위에 뜬
+    오버레이라면 게임이 잡힌다.
     """
     try:
         u = ctypes.windll.user32
         fg, _ = _foreground_pair()
         if not fg:
             return False
+        if _click_through(fg):
+            fg = _under_overlay()
+            if not fg or _click_through(fg):
+                return False
         cn = ctypes.create_unicode_buffer(64)
         u.GetClassNameW(ctypes.c_void_p(fg), cn, 64)
         # 뒤 네 개는 explorer의 일시 오버레이(Alt-Tab·작업 보기 등) — 화면을
@@ -2002,6 +2047,11 @@ def _fullscreen_now():
     프로세스 이름을 읽는 캡처 검사는 정말 숨기기 직전에만 한다.
     """
     if _tray_topmost() and not _fullscreen_foreground():
+        return False
+    # 클릭 통과 오버레이가 전면이면 Windows가 그것을 전체화면 앱으로 보고
+    # 작업표시줄 topmost를 뗀다 — 이때는 그 비트를 믿지 않고, 오버레이 밑의 창이
+    # 화면을 덮었을 때만 숨긴다.
+    if _overlay_foreground() and not _fullscreen_foreground():
         return False
     if _snip_overlay():
         return False
