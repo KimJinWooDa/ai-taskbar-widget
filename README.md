@@ -6,7 +6,7 @@
 
 [![Platform](https://img.shields.io/badge/Windows%2010%2F11-0078d4?style=flat-square)](#설치)
 [![Runtime](https://img.shields.io/badge/Standalone_EXE-no_Python-2ea043?style=flat-square)](#설치)
-[![Version](https://img.shields.io/badge/version-v3.21.1-d97757?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.21.2-d97757?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-6e7681?style=flat-square)](LICENSE)
 
 **[설치](#설치)** · **[업데이트 알림](#업데이트-알림)** · **[화면 구성](#화면-구성)** · **[루틴 알림](#루틴-알림)** · **[스킬 집계](#스킬-집계)** · **[개인정보](#네트워크와-개인정보)** · **[패치 이력](CHANGELOG.md)**
@@ -100,7 +100,7 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 | **Codex 사용량** | Codex 실행 중일 때만 | 계정에 있는 창(일간·주간)만, 보통 한 줄 |
 | **OpenCode 사용량** (`OC`) | OpenCode 실행 중 + Go 구독 연결 시 | Claude 오른쪽에 5시간·주간·월간, 콘솔과 같은 값 |
 | **Kimi Code 사용량** | Kimi Code 실행 및 로그인 중 | 계정에서 제공하는 5시간·주간·월간 사용량 |
-| **Antigravity 사용량** (`AG`) | Antigravity 실행 및 로그인 중 | 모델 계열(Gemini, Claude)별 한도와 리셋 시각 |
+| **Antigravity 사용량** (`AG`) | Antigravity 실행 및 로그인 중 | 모델 묶음(Gemini 등)별 한도와 리셋 시각 |
 | **Copilot 사용량** | GitHub CLI 로그인 + Copilot 한도 제공 시 | 계정이 제공하는 프리미엄·채팅 사용량 |
 | **루틴 알림** | 안 읽은 알림이 있을 때만 | 안 읽은 결과 건수 |
 
@@ -133,7 +133,7 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 - Kimi Code 값은 실행 중인 Kimi Code의 로컬 서버에 요청합니다. Kimi의 로그인
   갱신은 Kimi Code가 처리하며, 계정에 없는 사용량 창은 표시하지 않습니다.
 - Antigravity 값은 실행 중인 Antigravity의 로컬 서버에 요청합니다. 구글
-  로그인은 Antigravity가 처리하며, 요금제에 없는 모델은 표시하지 않습니다.
+  로그인은 Antigravity가 처리하며, 요금제에 없는 모델 묶음은 표시하지 않습니다.
   같은 계열에 모델이 여럿이면 가장 많이 쓴 모델의 값을 보여 줍니다.
 - Copilot 값은 기존 GitHub CLI(`gh`) 로그인으로 `api.github.com`의
   `copilot_internal/user`를 조회합니다. 첫 당사자 Copilot 클라이언트가 쓰는

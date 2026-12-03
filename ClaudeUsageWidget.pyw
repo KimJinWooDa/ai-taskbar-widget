@@ -34,7 +34,7 @@ from notifications import (NotificationService, LOG_PATH as NOTIFY_LOG,
                            ago as notify_ago, run_target as notify_run_target)
 from usage_providers import PROVIDERS, PROVIDER_BY_KEY
 
-__version__ = "3.21.1"
+__version__ = "3.21.2"
 
 APP_NAME = "ClaudeUsageWidget"
 HOME = os.path.expanduser("~")
@@ -602,6 +602,8 @@ ANTIGRAVITY_DAEMON_DIRS = tuple(os.path.join(path, "daemon")
                                 for path in ANTIGRAVITY_DATA_DIRS)
 ANTIGRAVITY_STATUS_PATH = ("/exa.language_server_pb.LanguageServerService/"
                            "GetUserStatus")
+ANTIGRAVITY_QUOTA_PATH = ("/exa.language_server_pb.LanguageServerService/"
+                          "RetrieveUserQuotaSummary")
 
 
 COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user"
@@ -783,6 +785,39 @@ def _pid_exe(pid):
     return ""
 
 
+def _antigravity_groups(data):
+    """One row per model group, as Antigravity's own usage page lists them."""
+    summary = data.get("response") if isinstance(data, dict) else None
+    groups = summary.get("groups") if isinstance(summary, dict) else None
+    windows = []
+    for group in groups if isinstance(groups, list) else []:
+        if not isinstance(group, dict):
+            continue
+        name, buckets = group.get("displayName"), group.get("buckets")
+        if not isinstance(name, str) or not isinstance(buckets, list):
+            continue
+        # "Gemini Models" -> "Gemini": the row already sits under the app name.
+        name = re.sub(r"\s+models?$", "", name.strip(), flags=re.I)
+        most_used = None
+        for bucket in buckets if name else []:
+            if not isinstance(bucket, dict) or bucket.get("disabled") is True:
+                continue
+            remaining = bucket.get("remainingFraction")
+            if isinstance(remaining, bool) \
+                    or not isinstance(remaining, (int, float)) \
+                    or not math.isfinite(remaining) or remaining < 0:
+                continue
+            reset = reset_datetime(bucket.get("resetTime"))
+            win = {"pct": (1 - min(remaining, 1)) * 100, "minutes": None,
+                   "label": name,
+                   "resets_at": reset.timestamp() if reset else None}
+            if most_used is None or win["pct"] > most_used["pct"]:
+                most_used = win
+        if most_used:
+            windows.append(most_used)
+    return windows
+
+
 def _antigravity_windows(data):
     """One row per model family, taking the most used model of each."""
     try:
@@ -847,20 +882,28 @@ def antigravity_usage_api():
                 if not _pid_exe(instance.get("pid")).startswith(
                         "language_server"):
                     continue
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}{ANTIGRAVITY_STATUS_PATH}",
-                    data=b"{}", headers={
-                        "Content-Type": "application/json",
-                        "Connect-Protocol-Version": "1",
-                        "X-Codeium-Csrf-Token": token})
-                with opener.open(req, timeout=5) as response:
-                    data = json.loads(response.read(1048576))
-                windows = _antigravity_windows(data)
-                if windows:
-                    return {"windows": windows, "ts": time.time()}
             except (OSError, ValueError, TypeError, AttributeError,
                     OverflowError):
                 continue
+            # The usage page's groups cover every model a plan includes. An
+            # older server has no such summary, only the per-model quota.
+            for rpc, parse in ((ANTIGRAVITY_QUOTA_PATH, _antigravity_groups),
+                               (ANTIGRAVITY_STATUS_PATH,
+                                _antigravity_windows)):
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{rpc}",
+                        data=b"{}", headers={
+                            "Content-Type": "application/json",
+                            "Connect-Protocol-Version": "1",
+                            "X-Codeium-Csrf-Token": token})
+                    with opener.open(req, timeout=5) as response:
+                        windows = parse(json.loads(response.read(1048576)))
+                except (OSError, ValueError, TypeError, AttributeError,
+                        OverflowError):
+                    continue
+                if windows:
+                    return {"windows": windows, "ts": time.time()}
     return None
 
 

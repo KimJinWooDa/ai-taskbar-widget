@@ -28,6 +28,22 @@ def _status(*models):
         "clientModelConfigs": list(models)}}}
 
 
+def _bucket(remaining, reset=None, **extra):
+    bucket = {"bucketId": "weekly", "displayName": "Weekly Limit Remaining",
+              "window": "weekly", "remainingFraction": remaining, **extra}
+    if reset:
+        bucket["resetTime"] = reset
+    return bucket
+
+
+def _group(name, *buckets):
+    return {"displayName": name, "buckets": list(buckets)}
+
+
+def _summary(*groups):
+    return {"response": {"groups": list(groups)}}
+
+
 class AntigravityApiTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -41,6 +57,7 @@ class AntigravityApiTests(unittest.TestCase):
                 "remainingFraction": .5, "resetTime": "2099-01-02T00:00:00Z"}),
             _model("Gemini 4 Carbon", {}, disabled=True),
             _model("Claude Opus 5.5", {"resetTime": "2099-01-03T00:00:00Z"}))
+        self.summary = None         # an older server: no usage summary
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -49,7 +66,13 @@ class AntigravityApiTests(unittest.TestCase):
                 test.requests.append((
                     self.path, self.headers.get("X-Codeium-Csrf-Token"),
                     self.rfile.read(length)))
-                body = json.dumps(test.payload).encode()
+                payload = test.payload
+                if self.path == widget.ANTIGRAVITY_QUOTA_PATH:
+                    payload = test.summary
+                    if payload is None:
+                        self.send_error(404)
+                        return
+                body = json.dumps(payload).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -94,10 +117,49 @@ class AntigravityApiTests(unittest.TestCase):
         self.assertEqual([(w["label"], w["pct"], w["minutes"])
                           for w in snap["windows"]],
                          [("Gemini", 50, None), ("Claude", 100, None)])
-        self.assertEqual(self.requests, [(
-            widget.ANTIGRAVITY_STATUS_PATH, "local-test-token", b"{}")])
+        self.assertEqual(self.requests, [
+            (widget.ANTIGRAVITY_QUOTA_PATH, "local-test-token", b"{}"),
+            (widget.ANTIGRAVITY_STATUS_PATH, "local-test-token", b"{}")])
         expected = widget.reset_datetime("2099-01-02T00:00:00Z").timestamp()
         self.assertEqual(snap["windows"][0]["resets_at"], expected)
+
+    def test_usage_page_groups_come_before_the_model_list(self):
+        self.summary = _summary(
+            _group("Gemini Models", _bucket(.75, "2099-01-01T00:00:00Z")),
+            _group(" Claude and GPT models ",
+                   _bucket(.5, "2099-01-02T00:00:00Z"),
+                   _bucket(0, "2099-01-03T00:00:00Z"),
+                   _bucket(0, "2099-01-04T00:00:00Z", disabled=True)),
+            _group("Locked Models", _bucket(.5, disabled=True)),
+            _group("Models", _bucket(1.5)))
+        snap = widget.antigravity_usage_api()
+        self.assertEqual([(w["label"], w["pct"], w["minutes"])
+                          for w in snap["windows"]],
+                         [("Gemini", 25, None), ("Claude and GPT", 100, None),
+                          ("Models", 0, None)])
+        self.assertEqual(self.requests, [(
+            widget.ANTIGRAVITY_QUOTA_PATH, "local-test-token", b"{}")])
+        expected = widget.reset_datetime("2099-01-03T00:00:00Z").timestamp()
+        self.assertEqual([w["resets_at"] for w in snap["windows"]][1:],
+                         [expected, None])
+
+    def test_summary_without_usable_groups_falls_back_to_the_models(self):
+        for summary in (
+                _summary(_group("", _bucket(.5)), _group(None, _bucket(.5)),
+                         _group("Gemini Models", _bucket("0.5"),
+                                _bucket(float("nan")), _bucket(-1),
+                                _bucket(True), {"remainingAmount": "12"},
+                                "junk"),
+                         _group("Claude Models"), "junk",
+                         {"displayName": "GPT Models", "buckets": "junk"}),
+                {"response": {"groups": "junk", "buckets": [_bucket(.5)]}},
+                {"response": None}, {}, []):
+            with self.subTest(summary=summary):
+                self.summary = summary
+                snap = widget.antigravity_usage_api()
+                self.assertEqual([(w["label"], w["pct"])
+                                  for w in snap["windows"]],
+                                 [("Gemini", 50), ("Claude", 100)])
 
     def test_dead_or_foreign_process_does_not_receive_the_token(self):
         for exe in ("", "notepad.exe"):
