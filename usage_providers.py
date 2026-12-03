@@ -23,9 +23,12 @@ PROVIDERS = (
     UsageProvider("kimi", "Kimi Code", "Kimi", "#1877f2",
                   ("kimi code.exe", "kimi.exe"), requires_running=True,
                   reader="kimi_usage_api"),
+    UsageProvider("antigravity", "Antigravity", "AG", "#34a853",
+                  ("antigravity.exe", "antigravity ide.exe"),
+                  requires_running=True, reader="antigravity_usage_api"),
     UsageProvider("copilot", "GitHub Copilot", "Copilot", "#6f42c1",
                   reader="copilot_usage_api"),
 )
 
 PROVIDER_BY_KEY = {provider.key: provider for provider in PROVIDERS}
-RUNNING_CLIENT_ORDER = ("claude", "codex", "opencode", "kimi")
+RUNNING_CLIENT_ORDER = ("claude", "codex", "opencode", "kimi", "antigravity")

@@ -6,7 +6,7 @@
 
 [![Platform](https://img.shields.io/badge/Windows%2010%2F11-0078d4?style=flat-square)](#설치)
 [![Runtime](https://img.shields.io/badge/Standalone_EXE-no_Python-2ea043?style=flat-square)](#설치)
-[![Version](https://img.shields.io/badge/version-v3.20.1-d97757?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.21.0-d97757?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-6e7681?style=flat-square)](LICENSE)
 
 **[설치](#설치)** · **[업데이트 알림](#업데이트-알림)** · **[화면 구성](#화면-구성)** · **[루틴 알림](#루틴-알림)** · **[스킬 집계](#스킬-집계)** · **[개인정보](#네트워크와-개인정보)** · **[패치 이력](CHANGELOG.md)**
@@ -100,6 +100,7 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
 | **Codex 사용량** | Codex 실행 중일 때만 | 계정에 있는 창(일간·주간)만, 보통 한 줄 |
 | **OpenCode 사용량** (`OC`) | OpenCode 실행 중 + Go 구독 연결 시 | Claude 오른쪽에 5시간·주간·월간, 콘솔과 같은 값 |
 | **Kimi Code 사용량** | Kimi Code 실행 및 로그인 중 | 계정에서 제공하는 5시간·주간·월간 사용량 |
+| **Antigravity 사용량** (`AG`) | Antigravity 실행 및 로그인 중 | 모델 계열(Gemini, Claude)별 한도와 리셋 시각 |
 | **Copilot 사용량** | GitHub CLI 로그인 + Copilot 한도 제공 시 | 계정이 제공하는 프리미엄·채팅 사용량 |
 | **루틴 알림** | 안 읽은 알림이 있을 때만 | 안 읽은 결과 건수 |
 
@@ -131,6 +132,9 @@ PowerShell에서 바로 돌리려면 `powershell -ExecutionPolicy Bypass -File .
   조회합니다. 폴백이 없어서 OpenCode에서 Go를 연결하지 않았으면 패널도 없습니다.
 - Kimi Code 값은 실행 중인 Kimi Code의 로컬 서버에 요청합니다. Kimi의 로그인
   갱신은 Kimi Code가 처리하며, 계정에 없는 사용량 창은 표시하지 않습니다.
+- Antigravity 값은 실행 중인 Antigravity의 로컬 서버에 요청합니다. 구글
+  로그인은 Antigravity가 처리하며, 요금제에 없는 모델은 표시하지 않습니다.
+  같은 계열에 모델이 여럿이면 가장 많이 쓴 모델의 값을 보여 줍니다.
 - Copilot 값은 기존 GitHub CLI(`gh`) 로그인으로 `api.github.com`의
   `copilot_internal/user`를 조회합니다. 첫 당사자 Copilot 클라이언트가 쓰는
   경로이지만 공개 안정 API는 아니므로 GitHub가 바꾸면 조회만 중단될 수
@@ -232,6 +236,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude\scheduled-tas
 | Codex 사용량 조회 | `chatgpt.com` | auth.json 토큰으로 잔량만 읽기 |
 | OpenCode 사용량 조회 | `opencode.ai` | OpenCode 로그인 토큰으로 Go 잔량만 읽기 |
 | Kimi Code 사용량 조회 | Kimi Code 로컬 서버 (`127.0.0.1`) | 실행 중인 Kimi Code가 계정의 사용량을 조회 |
+| Antigravity 사용량 조회 | Antigravity 로컬 서버 (`127.0.0.1`) | 실행 중인 Antigravity가 계정의 모델 한도를 조회 |
 | Copilot 사용량 조회 | `api.github.com` | 기존 GitHub CLI 로그인으로 Copilot 한도만 읽기 |
 | 업데이트 확인 (6시간마다) | `api.github.com` | 최신 릴리스 버전·패치노트만 읽기 |
 | 업데이트 설치 (자동, 끌 수 있음) · `install.cmd` | `github.com` | 릴리스의 새 EXE 다운로드 |

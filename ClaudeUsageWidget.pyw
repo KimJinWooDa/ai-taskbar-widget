@@ -34,7 +34,7 @@ from notifications import (NotificationService, LOG_PATH as NOTIFY_LOG,
                            ago as notify_ago, run_target as notify_run_target)
 from usage_providers import PROVIDERS, PROVIDER_BY_KEY
 
-__version__ = "3.20.1"
+__version__ = "3.21.0"
 
 APP_NAME = "ClaudeUsageWidget"
 HOME = os.path.expanduser("~")
@@ -594,6 +594,16 @@ KIMI_WINDOWS = (("limit5h", 300, "5시간"),
                 ("monthTotal", 43200, "월간"))
 
 
+# Antigravity's language server owns the Google login. Each running server
+# leaves a small file with its loopback port and a local request token.
+ANTIGRAVITY_DATA_DIRS = tuple(os.path.join(HOME, ".gemini", name)
+                              for name in ("antigravity", "antigravity-ide"))
+ANTIGRAVITY_DAEMON_DIRS = tuple(os.path.join(path, "daemon")
+                                for path in ANTIGRAVITY_DATA_DIRS)
+ANTIGRAVITY_STATUS_PATH = ("/exa.language_server_pb.LanguageServerService/"
+                           "GetUserStatus")
+
+
 COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user"
 _copilot_note = None
 
@@ -750,6 +760,110 @@ def kimi_usage_api():
     return None
 
 
+def _pid_exe(pid):
+    """Lower-case executable name of a live process, or '' when unknown."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return ""
+    try:
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED_INFORMATION
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            n = ctypes.wintypes.DWORD(512)
+            if k.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, buf,
+                                            ctypes.byref(n)):
+                return os.path.basename(buf.value).lower()
+        finally:
+            k.CloseHandle(ctypes.c_void_p(h))
+    except Exception:
+        pass
+    return ""
+
+
+def _antigravity_windows(data):
+    """One row per model family, taking the most used model of each."""
+    try:
+        configs = data["userStatus"]["cascadeModelConfigData"][
+            "clientModelConfigs"]
+    except (KeyError, TypeError):
+        return []
+    if not isinstance(configs, list):
+        return []
+    families = {}
+    for cfg in configs:
+        if not isinstance(cfg, dict) or cfg.get("disabled") is True:
+            continue
+        quota, label = cfg.get("quotaInfo"), cfg.get("label")
+        if not isinstance(quota, dict) or not isinstance(label, str) \
+                or not label.split():
+            continue
+        reset = reset_datetime(quota.get("resetTime"))
+        remaining = quota.get("remainingFraction")
+        if remaining is None:
+            # The server omits zero values, so a reset time without a
+            # fraction is a used-up quota. With neither there is no quota.
+            if reset is None:
+                continue
+            remaining = 0
+        if isinstance(remaining, bool) \
+                or not isinstance(remaining, (int, float)) \
+                or not math.isfinite(remaining) or remaining < 0:
+            continue
+        family = label.split()[0]
+        win = {"pct": (1 - min(remaining, 1)) * 100, "minutes": None,
+               "label": family,
+               "resets_at": reset.timestamp() if reset else None}
+        if family not in families or win["pct"] > families[family]["pct"]:
+            families[family] = win
+    return list(families.values())
+
+
+def antigravity_usage_api():
+    """Read model quota from a running Antigravity; never touch its login."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         _NoRedirect())
+    for folder in ANTIGRAVITY_DAEMON_DIRS:
+        try:
+            paths = [os.path.join(folder, name)
+                     for name in os.listdir(folder) if name.endswith(".json")]
+        except OSError:
+            continue
+        for path in paths:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    instance = json.load(f)
+                port = instance.get("httpPort")
+                token = instance.get("csrfToken")
+                if isinstance(port, bool) or not isinstance(port, int) \
+                        or not 0 < port < 65536:
+                    continue
+                if not isinstance(token, str) or not 0 < len(token) <= 512:
+                    continue
+                # A dead server's port may belong to another program by now;
+                # the local token goes only to a live language server.
+                if not _pid_exe(instance.get("pid")).startswith(
+                        "language_server"):
+                    continue
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{ANTIGRAVITY_STATUS_PATH}",
+                    data=b"{}", headers={
+                        "Content-Type": "application/json",
+                        "Connect-Protocol-Version": "1",
+                        "X-Codeium-Csrf-Token": token})
+                with opener.open(req, timeout=5) as response:
+                    data = json.loads(response.read(1048576))
+                windows = _antigravity_windows(data)
+                if windows:
+                    return {"windows": windows, "ts": time.time()}
+            except (OSError, ValueError, TypeError, AttributeError,
+                    OverflowError):
+                continue
+    return None
+
+
 def provider_installed(key):
     """Check local installation or login artifacts without network access."""
     import shutil
@@ -764,6 +878,7 @@ def provider_installed(key):
         "codex": (CODEX_AUTH_PATH, CODEX_SESS_DIR),
         "opencode": (OPENCODE_DB_PATH, OPENCODE_AUTH_PATH),
         "kimi": (KIMI_HOME,),
+        "antigravity": ANTIGRAVITY_DATA_DIRS,
     }
     return (any(shutil.which(command) for command in commands.get(key, ()))
             or any(os.path.exists(path) for path in markers.get(key, ())))
@@ -4129,6 +4244,7 @@ class TrayApp:
         self.codex_usage = None         # 워커가 쓰고 Tk 틱이 읽는다
         self.opencode_usage = None      # 〃
         self.kimi_usage = None
+        self.antigravity_usage = None
         self.copilot_usage = None
         self.notifications = NotificationService()
         self.notes_requested = threading.Event()
