@@ -75,6 +75,28 @@ def clamp(bounds, x, y, width, height):
     )
 
 
+def fit_dashboard(bounds, x, y, width, height, px):
+    """Keep the draggable header and resize grip inside the available work area."""
+    width = min(max(px(600), width), max(1, bounds.right - bounds.left - 12))
+    height = min(max(px(370), height), max(1, bounds.bottom - bounds.top - 12))
+    left, top = clamp(bounds, x, y, width, height)
+    return left, top, width, height
+
+
+def position_dashboard(owner, win, saved):
+    """Restore only on the same display. A disconnected screen falls back to the bar."""
+    if isinstance(saved, dict):
+        coords = [saved.get(key) for key in ("left", "top", "width", "height")]
+        if all(type(n) is int and abs(n) < 1000000 for n in coords) and min(coords[2:]) > 0:
+            left, top, width, height = coords
+            info = monitor(left + width // 2, top + height // 2)
+            if info.name == saved.get("monitor"):
+                x, y, w, h = fit_dashboard(info.work, left, top, width, height, owner._px)
+                win.geometry(f"{w}x{h}+{x}+{y}")
+                return
+    popup(owner, win, owner._px(710), owner._px(518))
+
+
 def popup(owner, win, width, height):
     x = owner.root.winfo_rootx() + owner._fix_w
     y = owner.root.winfo_rooty()

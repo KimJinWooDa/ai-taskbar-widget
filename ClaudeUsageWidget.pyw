@@ -42,7 +42,7 @@ from usage_history import UsageHistory
 from notifications import NotificationService
 from usage_providers import PROVIDERS, PROVIDER_BY_KEY
 
-__version__ = "3.22.0"
+__version__ = "3.23.0"
 
 APP_NAME = "ClaudeUsageWidget"
 HOME = os.path.expanduser("~")
@@ -2810,7 +2810,7 @@ class FloatingBar(threading.Thread):
             return "break"
         if not self._dragged:
             # 알림 패널은 알림 목록, 업데이트 패널은 업데이트 소식, 그 밖은
-            # 기존 대로 스킬 내역. 잠금 중에는 업데이트만 직접 누를 수 있다.
+            # 사용량 목록. 잠금 중에는 업데이트만 직접 누를 수 있다.
             kind = self._panel_kind_at(e.x_root - self.root.winfo_x())
             if self.app.cfg.get("bar_locked") and kind != "update":
                 return "break"
@@ -2848,9 +2848,13 @@ class FloatingBar(threading.Thread):
             self.app.mark_whats_new_seen(self._update_mode())
             log.info("update panel dismissed (right-click)")
             return "break"
-        self.app.cfg["bar_visible"] = False
-        save_config(self.app.cfg)
-        self._show(False)
+        # Use pystray's own message loop so both entry points share one menu.
+        from pystray._win32 import win32
+        icon = self.app.icon
+        hwnd = getattr(icon, "_hwnd", None)
+        if not (hwnd and getattr(icon, "_menu_handle", None)
+                and win32.PostMessage(hwnd, win32.WM_NOTIFY, 0, win32.WM_RBUTTONUP)):
+            self.dashboard.show("설정")
         return "break"
 
     def _update_mode(self):

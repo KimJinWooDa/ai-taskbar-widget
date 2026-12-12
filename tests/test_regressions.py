@@ -421,6 +421,12 @@ class InterfaceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dashboard.validate_options(bad)
 
+    def test_latest_notes_are_translated(self):
+        latest = w.changelog_entries(w.local_changelog())[0]
+        self.assertEqual(latest["v"], w.__version__)
+        for item in latest["items"]:
+            self.assertIn(item, ui.STRINGS)
+
     def test_every_literal_translation_and_format_token(self):
         for name in ("ClaudeUsageWidget.pyw", "dashboard.py"):
             tree = ast.parse((ROOT / name).read_text(encoding="utf-8"))

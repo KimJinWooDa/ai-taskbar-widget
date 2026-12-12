@@ -66,6 +66,43 @@ class UpdatePanelClickTests(unittest.TestCase):
         bar._save_pos(self._event())
         bar._toggle_details.assert_called_once_with()
 
+    def test_usage_right_click_posts_to_existing_tray_and_keeps_bar_visible(self):
+        from pystray._win32 import win32
+        bar = self._bar("usage")
+        bar.app.cfg["bar_locked"] = False
+        bar.app.icon = types.SimpleNamespace(_hwnd=123, _menu_handle=(456, []))
+        with mock.patch.object(win32, "PostMessage", return_value=1) as post:
+            self.assertEqual(bar._hide_click(self._event()), "break")
+            post.assert_called_once_with(123, win32.WM_NOTIFY, 0, win32.WM_RBUTTONUP)
+        bar._show.assert_not_called()
+        self.assertTrue(bar.app.cfg["bar_visible"])
+
+    def test_missing_tray_or_failed_message_preserves_access_to_settings(self):
+        from pystray._win32 import win32
+        bar = self._bar("usage")
+        bar.app.cfg["bar_locked"] = False
+        bar.dashboard = mock.Mock()
+        for icon in (None, types.SimpleNamespace(_hwnd=123, _menu_handle=(456, []))):
+            bar.app.icon = icon
+            with mock.patch.object(win32, "PostMessage", return_value=0):
+                bar._hide_click(self._event())
+            bar.dashboard.show.assert_called_with("설정")
+        self.assertEqual(bar.dashboard.show.call_count, 2)
+        self.assertTrue(bar.app.cfg["bar_visible"])
+
+    def test_alert_and_update_right_click_keep_their_own_actions(self):
+        for kind in ("notify", "update"):
+            bar = self._bar(kind)
+            bar.app.cfg["bar_locked"] = False
+            bar._hide_click(self._event())
+            if kind == "notify":
+                bar.app.notifications.mark_all_read.assert_called_once_with()
+                bar.app.mark_whats_new_seen.assert_not_called()
+            else:
+                bar.app.mark_whats_new_seen.assert_called_once_with("installed")
+                bar.app.notifications.mark_all_read.assert_not_called()
+            self.assertTrue(bar.app.cfg["bar_visible"])
+
     def test_locked_bar_keeps_native_click_through_with_only_update_hitbox(self):
         bar = self._bar()
         bar._shown = True

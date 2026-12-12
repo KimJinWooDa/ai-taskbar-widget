@@ -10,6 +10,19 @@ STRINGS = {
     "지금 새로고침": ("Refresh now", "今すぐ更新"),
     "한도": ("Limit", "上限"),
     "서비스": ("Service", "サービス"),
+    "전체 서비스": ("All services", "全サービス"),
+    "기본 순서": ("Default order", "標準の順序"),
+    "사용률 높은 순": ("Highest usage", "使用率が高い順"),
+    "잔여율 낮은 순": ("Least remaining", "残りが少ない順"),
+    "재설정 빠른 순": ("Next reset", "リセットが早い順"),
+    "90% 이상": ("≥ 90%", "90%以上"),
+    "10% 이하": ("≤ 10%", "10%以下"),
+    "표 복사": ("Copy table", "表をコピー"),
+    "복사됨": ("Copied", "コピー済み"),
+    "조건에 맞는 한도가 없습니다.": (
+        "No limits match your filters.",
+        "条件に合う利用枠はありません。",
+    ),
     "사용률": ("Used", "使用率"),
     "잔여율": ("Left", "残り"),
     "재설정": ("Reset", "リセット"),
@@ -161,6 +174,8 @@ STRINGS = {
     "알림 켜기": ("Unmute", "通知オン"),
     "제목별 묶기": ("Group by title", "タイトル別にまとめる"),
     "전체 읽음": ("Mark all read", "すべて既読"),
+    "검색 결과 읽음": ("Mark results read", "検索結果を既読に"),
+    "검색 결과 지우기": ("Clear results", "検索結果を消去"),
     "제목": ("Title", "タイトル"),
     "받은 시각": ("Received", "受信日時"),
     "성공": ("Success", "成功"),
@@ -234,6 +249,30 @@ STRINGS = {
     "새 버전 파일을 확인하지 못했습니다.": (
         "Could not verify the release files.",
         "更新ファイルを確認できませんでした。",
+    ),
+    "**사용량 필터와 정렬**을 추가했습니다. 서비스별로 보거나 사용률이 90% 이상인 한도만 골라 표로 복사할 수 있습니다.": (
+        "**Filter and sort usage** by service, usage or reset time. Show only limits at 90% or more and copy the filtered table.",
+        "**使用量の絞り込みと並べ替え**に対応しました。サービス別や使用率90%以上の利用枠に絞って表をコピーできます。",
+    ),
+    "사용량 탭에서 사용률과 잔여율을 바로 전환할 수 있습니다.": (
+        "Switch between used and remaining percentages on the Usage tab.",
+        "使用量タブで使用率と残りの割合を切り替えられます。",
+    ),
+    "작업표시줄의 사용량을 우클릭하면 트레이 메뉴가 열립니다.": (
+        "Right-click usage on the taskbar to open the tray menu.",
+        "タスクバーの使用量を右クリックするとトレイメニューが開きます。",
+    ),
+    "창 위치와 크기를 기억합니다. 표시 항목을 바꿔도 설정 화면이 맨 위로 돌아가지 않습니다.": (
+        "The widget remembers the window position and size. Changing which limits are shown keeps your place in Settings.",
+        "ウィンドウの位置とサイズを記憶します。表示項目を変更しても設定画面が先頭に戻らなくなりました。",
+    ),
+    "`Ctrl+1`부터 `Ctrl+4`로 탭을 이동하고 `F5`로 현재 탭을 새로고칠 수 있습니다.": (
+        "Use `Ctrl+1` through `Ctrl+4` to switch tabs and `F5` to refresh the current tab.",
+        "`Ctrl+1` から `Ctrl+4` でタブを切り替え、`F5` で現在のタブを更新できます。",
+    ),
+    "알림 목록을 열어 둔 동안 새 알림이 표시됩니다. 검색 중에는 검색 결과만 읽음으로 표시하거나 지울 수 있습니다.": (
+        "New alerts appear while the list is open. During a search, bulk actions only mark or clear matching alerts.",
+        "通知一覧を開いたまま新しい通知を確認できます。検索中の一括既読と削除は検索結果だけに適用されます。",
     ),
     "**한도별 사용량과 재설정 시각**을 사용량 탭에서 확인할 수 있습니다.": (
         "**Usage and reset times** are listed separately for each limit.",

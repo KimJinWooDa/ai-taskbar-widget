@@ -237,6 +237,7 @@ class NotificationService:
     def __init__(self):
         self._lock = threading.RLock()
         self._entries = []
+        self._revision = 0
         self._stamp = None
         self._pending_save = False
         read, cleared = _load_counts()
@@ -286,12 +287,15 @@ class NotificationService:
                 if stamp != (st.st_mtime_ns, st.st_size):
                     return
             except FileNotFoundError:
+                if self._stamp is not None:
+                    self._revision += 1
                 self._stamp = None
                 self._entries = []
                 return
             except OSError:
                 return
             self._stamp = stamp
+            self._revision += 1
             self._entries = rows
             if not rows:
                 return
@@ -308,13 +312,20 @@ class NotificationService:
             if dirty:
                 self._persist()
 
-    def snapshot(self):
-        self.refresh()
+    def snapshot_since(self, revision=None, *, force=False):
+        """A consistent view for the open alert list. Skip copying unchanged rows."""
+        self.refresh(force=force)
         with self._lock:
+            if self._revision == revision:
+                return revision, None
             visible = [dict(r, pinned=r["id"] in self._pinned,
                             muted=r["title"] in self._muted, read=r["id"] in self._read)
                        for r in self._entries if r["id"] not in self._cleared]
-            return visible, [r for r in visible if not r["read"] and not r["muted"]]
+            return self._revision, visible
+
+    def snapshot(self):
+        _, visible = self.snapshot_since()
+        return visible, [r for r in visible if not r["read"] and not r["muted"]]
 
     def mark_all_read(self, upto=None):
         rows, _ = self.snapshot()
@@ -339,6 +350,7 @@ class NotificationService:
                 self._muted.symmetric_difference_update({r["title"] for r in rows})
             else:
                 raise ValueError(action)
+            self._revision += 1
             self._persist()
 
     def cleared_count(self):

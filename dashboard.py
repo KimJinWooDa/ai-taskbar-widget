@@ -122,6 +122,33 @@ def csv_safe(value):
     )
 
 
+def usage_rows(readings, order, service, sort, urgent, now):
+    """Sort a fresh list. Used and remaining modes share the same risk order."""
+    rows = [
+        row
+        for row in readings
+        if (not service or row[0] == service)
+        and (not urgent or (row[2] >= 90 and (not row[3] or row[3] > now)))
+    ]
+    if order:
+        rank = {key: i for i, key in enumerate(order)}
+        rows.sort(key=lambda r: rank.get(r[0], len(rank)))
+    if sort == 1:
+        rows.sort(key=lambda r: (bool(r[3] and r[3] <= now), -r[2]))
+    elif sort == 2:
+        rows.sort(key=lambda r: r[3] if r[3] and r[3] > now else float("inf"))
+    return rows
+
+
+def table_text(table):
+    """Keep one field per cell, including for provider-supplied limit names."""
+
+    def cell(text):
+        return csv_safe(text.replace("\t", " ").replace("\r", " ").replace("\n", " "))
+
+    return "\n".join("\t".join(map(cell, row)) for row in table)
+
+
 class Dashboard:
     def __init__(self, bar):
         self.bar = bar
@@ -133,6 +160,9 @@ class Dashboard:
         self.completed = queue.SimpleQueue()
         self.skill_sort = ("total_count", True)
         self.period = self.client = 0
+        self.usage_service = ""
+        self.usage_sort = 0
+        self.urgent_only = False
         self.history_days = 1
         self.chart = None
         self.group = False
@@ -143,13 +173,45 @@ class Dashboard:
         self.pending = set()
         self.active_alerts = []
         self.tick_at = 0
+        self.scroller = self.search_entry = None
+        self.positions = {}
+        self.selections = {}
+        self.drag = None
+
+    def remember_tab(self):
+        if not self.win or not self.tab:
+            return
+        if self.scroller:
+            self.positions[self.tab] = self.scroller.yview()[0]
+        elif self.tab in ("스킬", "알림"):
+            self.positions[self.tab] = self.tree.yview()[0]
+            selection = self.tree.selection()
+            if selection:
+                self.selections[self.tab] = selection[0]
+            else:
+                self.selections.pop(self.tab, None)
+
+    def restore_tab(self, section):
+        self.win.update_idletasks()
+        target = self.scroller if self.scroller else self.tree
+        if section and self.tab == "설정":
+            row = self.destinations[section]
+            height = max(1, row.master.winfo_height())
+            target.yview_moveto(max(0, row.winfo_y() - self.px(5)) / height)
+        else:
+            target.yview_moveto(self.positions.get(self.tab, 0))
 
     def close(self):
+        self.remember_tab()
         if self.win:
             self.win.destroy()
         self.win = None
         self.tab = ""
+        self.drag = None
         self.chart = None
+        self.scroller = self.search_entry = None
+        self.positions.pop("알림", None)
+        self.selections.pop("알림", None)
 
     def label(self, parent, text, color=INK, size=10, bold=False, **kw):
         return tk.Label(
@@ -188,24 +250,36 @@ class Dashboard:
         f.pack(side=side, fill="x", **kw)
         return f
 
-    def show(self, tab="사용량", toggle=False):
+    def show(self, tab="사용량", toggle=False, *, section=None):
         if toggle and self.win and self.tab == tab:
             self.close()
             return
-        if self.win is None:
+        self.remember_tab()
+        opening = self.win is None
+        if opening:
             win = self.win = tk.Toplevel(self.bar.root, bg=PAPER)
             win.withdraw()
             win.overrideredirect(True)
             win.attributes("-topmost", True)
             win.attributes("-toolwindow", True)
-            width, height = self.px(710), self.px(518)
-            window_layout.popup(self.bar, win, width, height)
-            win.bind("<Escape>", lambda e: self.close())
+            window_layout.position_dashboard(self.bar, win, self.cfg.get("dashboard_bounds"))
+            win.protocol("WM_DELETE_WINDOW", self.close)
+            win.bind("<Escape>", self.escape)
             win.bind("<Control-f>", lambda e: self.focus_search())
             win.bind("<MouseWheel>", self.scroll)
-            win.bind(
-                "<Control-Tab>", lambda e: self.show(TABS[(TABS.index(self.tab) + 1) % len(TABS)])
-            )
+            for key in ("Prior", "Next", "Home", "End"):
+                win.bind(f"<{key}>", self.scroll_key)
+            for key in ("<F5>", "<Control-r>"):
+                win.bind(key, lambda e: self.refresh())
+            for index, key in enumerate(TABS, 1):
+                win.bind(f"<Control-Key-{index}>", lambda e, t=key: self.switch_tab(t))
+            for key, direction in (("<Control-Tab>", 1), ("<Control-Shift-Tab>", -1)):
+                win.bind(
+                    key,
+                    lambda e, step=direction: self.switch_tab(
+                        TABS[(TABS.index(self.tab) + step) % len(TABS)]
+                    ),
+                )
             win.configure(highlightthickness=1, highlightbackground="#cbd0d7")
             style = ttk.Style(win)
             style.configure(
@@ -225,12 +299,13 @@ class Dashboard:
             win.deiconify()
         self.tab = tab
         self.last = self.selected = self.search_entry = self.scroller = None
-        self.chart = None
         for child in self.win.winfo_children():
             child.destroy()
         head = self.frame(self.win, padx=self.px(16), pady=(self.px(9), 0))
         head.bind("<Button-1>", lambda e: self.start_move(e, False))
         head.bind("<B1-Motion>", lambda e: self.move(e, False))
+        head.bind("<ButtonRelease-1>", self.finish_move)
+        head.bind("<Double-Button-1>", self.reset_geometry)
         self.button(head, "×", self.close).pack(side="right")
         self.button(head, tr("지금 새로고침"), self.refresh, True).pack(
             side="right", padx=self.px(14)
@@ -244,12 +319,34 @@ class Dashboard:
         grip.place(relx=1, rely=1, anchor="se")
         grip.bind("<Button-1>", lambda e: self.start_move(e, True))
         grip.bind("<B1-Motion>", lambda e: self.move(e, True))
+        grip.bind("<ButtonRelease-1>", self.finish_move)
         self.body = tk.Frame(self.win, bg=PAPER)
         self.body.pack(fill="both", expand=True, padx=self.px(20), pady=self.px(12))
         {"사용량": self.usage, "스킬": self.skills, "알림": self.alerts, "설정": self.settings}[
             tab
         ]()
+        self.restore_tab(section)
         self.win.lift()
+        if opening:
+            # The borderless popup does not activate automatically on reopen.
+            self.win.focus_force()
+        else:
+            self.win.focus_set()
+
+    def switch_tab(self, tab):
+        if self.tab != tab:
+            self.show(tab)
+        return "break"
+
+    def escape(self, event=None):
+        if self.search_entry and self.search_entry.get():
+            self.search_entry.delete(0, "end")
+            self.search_entry.focus_set()
+        elif self.tab == "사용량" and self.chart:
+            self.draw_chart()
+        else:
+            self.close()
+        return "break"
 
     def start_move(self, e, resize):
         self.drag = (
@@ -263,23 +360,77 @@ class Dashboard:
         return "break"
 
     def move(self, e, resize):
+        if not self.drag:
+            return "break"
         x, y, left, top, width, height = self.drag
         if resize:
-            self.win.geometry(
-                f"{max(self.px(600), width + e.x_root - x)}x{max(self.px(370), height + e.y_root - y)}"
-            )
+            area = window_layout.monitor(left, top).work
+            width += e.x_root - x
+            height += e.y_root - y
         else:
-            self.win.geometry(f"+{left + e.x_root - x}+{top + e.y_root - y}")
+            area = window_layout.monitor(e.x_root, e.y_root).work
+            left += e.x_root - x
+            top += e.y_root - y
+        left, top, width, height = window_layout.fit_dashboard(
+            area, left, top, width, height, self.px
+        )
+        self.win.geometry(f"{width}x{height}+{left}+{top}")
+        return "break"
+
+    def finish_move(self, event):
+        if self.drag:
+            self.win.update_idletasks()
+            x, y = self.win.winfo_x(), self.win.winfo_y()
+            w, h = self.win.winfo_width(), self.win.winfo_height()
+            if self.drag[2:] != (x, y, w, h):
+                info = window_layout.monitor(x + w // 2, y + h // 2)
+                self.commit(
+                    dashboard_bounds=dict(monitor=info.name, left=x, top=y, width=w, height=h)
+                )
+            self.drag = None
+        return "break"
+
+    def reset_geometry(self, event):
+        self.drag = None
+        if self.commit(dashboard_bounds=None):
+            window_layout.position_dashboard(self.bar, self.win, None)
         return "break"
 
     def focus_search(self):
         if self.search_entry:
             self.search_entry.focus_set()
             self.search_entry.select_range(0, "end")
+        return "break"
 
     def scroll(self, event):
         if self.scroller and event.widget.winfo_class() not in ("Text", "Treeview", "TCombobox"):
             self.scroller.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    def scroll_key(self, event):
+        if not self.scroller or event.widget.winfo_class() in (
+            "TCombobox",
+            "Entry",
+            "TEntry",
+            "Text",
+        ):
+            return
+        if event.keysym in ("Home", "End"):
+            self.scroller.yview_moveto(0 if event.keysym == "Home" else 1)
+        else:
+            self.scroller.yview_scroll(-1 if event.keysym == "Prior" else 1, "pages")
+        return "break"
+
+    def combo(self, parent, **kwargs):
+        # A wheel gesture over a closed list must not switch accounts or languages.
+        control = ttk.Combobox(parent, **kwargs)
+
+        def wheel(event):
+            target = self.scroller or self.tree
+            target.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            return "break"
+
+        control.bind("<MouseWheel>", wheel)
+        return control
 
     def scroll_area(self):
         box = tk.Frame(self.body, bg=PAPER)
@@ -298,13 +449,14 @@ class Dashboard:
         return inside
 
     def refresh(self):
-        self.app.refresh_usage()
         self.last = None
         if self.tab == "스킬":
             self.app.inventory_wake.set()
         elif self.tab == "알림":
-            self.active_alerts, _ = self.app.notifications.snapshot()
-            self.render_alerts()
+            self.load_alerts(force=True)
+        else:
+            self.app.refresh_usage()
+        return "break"
 
     def tick(self):
         while not self.completed.empty():
@@ -318,28 +470,144 @@ class Dashboard:
             self.render_skills()
         elif self.tab == "설정":
             self.connections()
+        elif self.tab == "알림":
+            self.load_alerts()
 
     def usage(self):
         foot = self.frame(self.body, "bottom", pady=(8, 0))
-        self.button(foot, tr("사용량 알림 설정"), lambda: self.show("설정"), True).pack(
+        self.button(
+            foot, tr("사용량 알림 설정"), lambda: self.show("설정", section="alerts"), True
+        ).pack(side="right")
+        self.button(foot, tr("연동 상태"), lambda: self.show("설정", section="connections")).pack(
             side="right"
         )
-        self.button(foot, tr("연동 상태"), lambda: self.show("설정")).pack(side="right")
         self.status = self.label(foot, "", MUTED, 9)
         self.status.pack(side="left")
         self.graph = tk.Frame(self.body, bg=PAPER)
         self.graph.pack(side="bottom", fill="x")
+        self.usage_controls()
         self.grid = self.scroll_area()
         self.render_usage()
 
+    def usage_controls(self):
+        strip = self.frame(self.body, pady=(0, self.px(11)))
+        self.services = ()
+        self.mode = None
+        for attr, width, gap in (("service_box", 14, 6), ("sort_box", 16, 6)):
+            box = self.combo(strip, state="readonly", font=("맑은 고딕", 10), width=width)
+            box.bind("<<ComboboxSelected>>", self.filter_usage)
+            box.pack(side="left", padx=(0, self.px(gap)))
+            setattr(self, attr, box)
+        self.urgent_value = tk.BooleanVar(value=self.urgent_only)
+        self.urgent_box = tk.Checkbutton(
+            strip,
+            variable=self.urgent_value,
+            command=self.filter_usage,
+            font=("맑은 고딕", 10),
+            bg=PAPER,
+            fg=INK,
+            activebackground=PAPER,
+        )
+        self.urgent_box.pack(side="left", padx=(0, self.px(5)))
+        segment = tk.Frame(strip, bg="#c4d8d5", padx=1, pady=1)
+        segment.pack(side="left", padx=(0, self.px(4)))
+        self.mode_buttons = []
+        for remaining, name in ((False, "사용률"), (True, "잔여율")):
+            b = self.button(segment, tr(name), lambda value=remaining: self.change_mode(value))
+            b.configure(pady=self.px(3), padx=self.px(8))
+            b.pack(side="left")
+            self.mode_buttons.append(b)
+        self.copy_timer = None
+        self.copy_button = self.button(strip, tr("표 복사"), self.copy_usage, True)
+        self.copy_button.configure(padx=self.px(3))
+        self.copy_button.pack(side="right")
+
+    def sync_controls(self, readings, remaining):
+        keys = dict.fromkeys(r[0] for r in readings)
+        if self.usage_service and self.usage_service not in self.cfg.get("disabled_providers", []):
+            # Keep the chosen service during a temporary gap in readings.
+            keys[self.usage_service] = None
+        services = ("", *keys)
+        if self.services != services:
+            self.services = services
+            if self.usage_service not in services:
+                self.usage_service = ""
+            labels = [tr("전체 서비스")] + [PROVIDER_BY_KEY[k].label for k in keys]
+            self.service_box.configure(values=labels)
+            self.service_box.current(services.index(self.usage_service))
+        if self.mode != remaining:
+            self.mode = remaining
+            self.sort_box.configure(
+                values=(
+                    tr("기본 순서"),
+                    tr("잔여율 낮은 순") if remaining else tr("사용률 높은 순"),
+                    tr("재설정 빠른 순"),
+                )
+            )
+            self.sort_box.current(self.usage_sort)
+            self.urgent_box.configure(text=tr("10% 이하") if remaining else tr("90% 이상"))
+            for i, btn in enumerate(self.mode_buttons):
+                active = i == remaining
+                btn.configure(
+                    bg=ACCENT if active else PAPER,
+                    fg="white" if active else MUTED,
+                    font=("맑은 고딕", 10, "bold" if active else "normal"),
+                )
+
+    def filter_usage(self, event=None):
+        self.usage_service = self.services[self.service_box.current()]
+        self.usage_sort = self.sort_box.current()
+        self.urgent_only = self.urgent_value.get()
+        self.scroller.yview_moveto(0)
+        self.render_usage()
+
+    def change_mode(self, remaining):
+        if remaining != bool(self.cfg.get("usage_remaining")) and self.commit(
+            usage_remaining=remaining
+        ):
+            self.render_usage()
+
+    def copy_text(self, value):
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(value)
+            return True
+        except tk.TclError:
+            messagebox.showerror(tr("복사"), tr("작업 실패"), parent=self.win)
+            return False
+
+    def copy_usage(self):
+        if len(self.usage_table) < 2 or not self.copy_text(table_text(self.usage_table)):
+            return
+        button = self.copy_button
+        if self.copy_timer:
+            self.bar.root.after_cancel(self.copy_timer)
+        button.configure(text=tr("복사됨"))
+
+        def reset():
+            if button.winfo_exists():
+                self.copy_timer = None
+                button.configure(text=tr("표 복사"))
+
+        self.copy_timer = self.bar.root.after(1400, reset)
+
     def render_usage(self):
-        rows = self.app.all_readings()
-        remaining = self.cfg.get("usage_remaining")
+        readings = self.app.all_readings()
+        remaining = bool(self.cfg.get("usage_remaining"))
+        order = self.cfg.get("provider_order", [])
+        now = time.time()
+        self.sync_controls(readings, remaining)
+        rows = usage_rows(
+            readings, order, self.usage_service, self.usage_sort, self.urgent_only, now
+        )
         key = (
             tuple(rows),
             remaining,
-            int(time.time() // 30),
-            tuple(self.app.provider_status.items()),
+            int(now // 30),
+            self.usage_service,
+            self.usage_sort,
+            self.urgent_only,
+            tuple(bool(r[3] and r[3] <= now) for r in rows),
         )
         if self.last == key:
             return
@@ -349,23 +617,36 @@ class Dashboard:
             item.destroy()
         for j, weight in enumerate((23, 26, 23, 18, 10)):
             self.grid.columnconfigure(j, weight=weight, uniform="usage")
-        for j, name in enumerate(
-            ("서비스", "한도", "잔여율" if remaining else "사용률", "재설정", "갱신")
-        ):
-            self.label(self.grid, tr(name), MUTED, 9).grid(row=0, column=j, sticky="w", pady=(0, 6))
+        headers = (
+            tr("서비스"),
+            tr("한도"),
+            tr("잔여율") if remaining else tr("사용률"),
+            tr("재설정"),
+            tr("갱신"),
+        )
+        self.usage_table = [headers]
+        if self.copy_timer:
+            self.bar.root.after_cancel(self.copy_timer)
+            self.copy_timer = None
+        self.copy_button.configure(state="normal" if rows else "disabled", text=tr("표 복사"))
+        for j, name in enumerate(headers):
+            self.label(self.grid, name, MUTED, 9).grid(row=0, column=j, sticky="w", pady=(0, 6))
         for i, (service, name, pct, reset, stamp, source) in enumerate(rows, 1):
-            expired = reset and reset <= time.time()
+            expired = reset and reset <= now
             text = "—" if expired else self.app.display_value(pct, reset)
             color = RISK if not expired and pct >= 90 else ACCENT
+            title = PROVIDER_BY_KEY[service].label
+            limit, reset_label, updated = ui.window(name), stamp_label(reset), short_time(stamp)
+            self.usage_table.append((title, limit, text, reset_label, updated))
 
             def select(event=None, s=service, k=name):
                 self.draw_chart(s, k)
 
-            label = self.button(self.grid, PROVIDER_BY_KEY[service].label, select, True, anchor="w")
+            label = self.button(self.grid, title, select, True, anchor="w")
             label.configure(fg=INK, padx=0)
             label.grid(row=i, column=0, sticky="ew", pady=self.px(4))
             lbl = self.label(
-                self.grid, ui.window(name), wraplength=self.px(136), justify="left", cursor="hand2"
+                self.grid, limit, wraplength=self.px(136), justify="left", cursor="hand2"
             )
             lbl.grid(row=i, column=1, sticky="w")
             lbl.bind("<Button-1>", select)
@@ -380,19 +661,24 @@ class Dashboard:
                 tk.Frame(track, bg=color).place(
                     relwidth=max(0, min(1, (100 - pct if remaining else pct) / 100)), relheight=1
                 )
-            self.label(self.grid, stamp_label(reset), MUTED, 9).grid(row=i, column=3, sticky="w")
-            stale = source != "api" or time.time() - stamp > 900
-            self.label(self.grid, short_time(stamp), RISK if stale else MUTED, 9).grid(
+            self.label(self.grid, reset_label, MUTED, 9).grid(row=i, column=3, sticky="w")
+            stale = source != "api" or now - stamp > 900
+            self.label(self.grid, updated, RISK if stale else MUTED, 9).grid(
                 row=i, column=4, sticky="w"
             )
         if not rows:
-            self.label(self.grid, tr("데이터 없음"), MUTED).grid(
-                row=1, column=0, columnspan=5, pady=32
+            message = (
+                tr("조건에 맞는 한도가 없습니다.")
+                if self.usage_service or self.urgent_only
+                else tr("데이터 없음")
             )
-        self.status.configure(text=tr("서비스 이름을 누르면 사용 기록이 열립니다."))
+            self.label(self.grid, message, MUTED).grid(row=1, column=0, columnspan=5, pady=32)
+        self.status.configure(text=tr("서비스 이름을 누르면 사용 기록이 열립니다.") if rows else "")
         self.scroller.after_idle(lambda cv=self.scroller: cv.yview_moveto(first))
         if self.chart:
-            self.draw_chart(*self.chart)
+            if not any(r[:2] == self.chart for r in rows):
+                self.chart = None
+            self.draw_chart(*(self.chart or ()))
 
     def draw_chart(self, key=None, name=None):
         for item in self.graph.winfo_children():
@@ -469,8 +755,21 @@ class Dashboard:
             setattr(self, name, text.get())
             self.last = None
             draw()
+            self.tree.yview_moveto(0)
 
         text.trace_add("write", change)
+
+        def select_result(event):
+            items = self.tree.get_children()
+            if items:
+                self.tree.selection_set(items[0])
+                self.tree.focus(items[0])
+                self.tree.see(items[0])
+                self.tree.focus_set()
+            return "break"
+
+        self.search_entry.bind("<Down>", select_result)
+        self.search_entry.bind("<Return>", select_result)
 
     def table(self, columns):
         box = tk.Frame(self.body, bg=PAPER)
@@ -510,7 +809,7 @@ class Dashboard:
         self.search(top, "skill_search", self.render_skills)
         clients = (tr("전체"), "Claude", "Codex")
         for attr, choices in (("client", clients), ("period", tuple(map(tr, PERIODS)))):
-            combo = ttk.Combobox(top, state="readonly", values=choices, width=11)
+            combo = self.combo(top, state="readonly", values=choices, width=11)
             combo.pack(side="left", padx=3)
             combo.current(getattr(self, attr))
 
@@ -566,6 +865,7 @@ class Dashboard:
             self.tree.heading(key, command=sort)
         self.tree.bind("<<TreeviewSelect>>", self.skill_select)
         self.tree.bind("<Button-3>", self.skill_context)
+        self.tree.bind("<Control-c>", self.copy_selection)
         self.render_skills()
 
     def render_skills(self):
@@ -592,7 +892,7 @@ class Dashboard:
         ]
         filtered.sort(key=lambda r: r[key] or 0, reverse=descending)
         tree = self.tree
-        previous = tree.selection()
+        previous = next(iter(tree.selection()), self.selections.get("스킬"))
         offset = tree.yview()[0]
         tree.delete(*tree.get_children())
         self.skill_rows = {}
@@ -623,13 +923,16 @@ class Dashboard:
             )
         )
         if filtered:
-            tree.selection_set(
-                previous[0] if previous and tree.exists(previous[0]) else tree.get_children()[0]
-            )
+            chosen = previous if previous and tree.exists(previous) else tree.get_children()[0]
+            tree.selection_set(chosen)
+            tree.focus(chosen)
             tree.yview_moveto(offset)
         self.skill_select()
 
     def description(self, value):
+        # Keep text selection and scroll position on periodic refreshes.
+        if self.desc.get("1.0", "end-1c") == value:
+            return
         self.desc.configure(state="normal")
         self.desc.delete("1.0", "end")
         self.desc.insert("end", value)
@@ -685,6 +988,16 @@ class Dashboard:
             self.completed.put(done)
 
         threading.Thread(target=translate, daemon=True).start()
+
+    def copy_selection(self, event=None):
+        if self.tree.selection():
+            text = (
+                self.tree.selection()[0].split("|", 1)[1]
+                if self.tab == "스킬"
+                else self.desc.get("1.0", "end-1c")
+            )
+            self.copy_text(text)
+        return "break"
 
     def skill_context(self, event):
         iid = self.tree.identify_row(event.y)
@@ -760,7 +1073,8 @@ class Dashboard:
         threading.Thread(target=worker, daemon=True).start()
 
     def alerts(self):
-        self.active_alerts, unread = self.app.notifications.snapshot()
+        self.alert_revision = None
+        self.displayed_alert = self.selections.get("알림")
         top = self.frame(self.body)
         self.search(top, "alert_search", self.render_alerts)
 
@@ -771,10 +1085,12 @@ class Dashboard:
 
         grouping = self.button(top, tr("제목별 묶기"), group, self.group)
         grouping.pack(side="left")
-        self.button(
-            top, tr("전체 읽음"), lambda: self.alert_action("read", self.active_alerts)
-        ).pack(side="left")
-        self.button(top, tr("모두 지우기"), self.clear_alerts).pack(side="right")
+        self.read_btn = self.button(
+            top, tr("전체 읽음"), lambda: self.alert_action("read", self.matching_alerts)
+        )
+        self.read_btn.pack(side="left")
+        self.clear_btn = self.button(top, tr("모두 지우기"), self.clear_alerts)
+        self.clear_btn.pack(side="right")
         self.action_row = self.frame(self.body, "bottom")
         self.desc = tk.Text(
             self.body,
@@ -791,20 +1107,48 @@ class Dashboard:
         self.desc.pack(side="bottom", fill="x", pady=5)
         self.table([("flag", "알림", 83), ("title", "제목", 255), ("time", "받은 시각", 130)])
         self.tree.bind("<<TreeviewSelect>>", self.alert_select)
-        self.render_alerts()
+        self.tree.bind("<Control-c>", self.copy_selection)
+        self.load_alerts(initial="알림" not in self.positions and not self.alert_search)
 
-    def render_alerts(self):
+    def load_alerts(self, *, force=False, initial=False):
+        self.alert_revision, rows = self.app.notifications.snapshot_since(
+            self.alert_revision, force=force
+        )
+        if rows is not None:
+            self.active_alerts = rows
+            self.render_alerts(initial=initial)
+
+    def render_alerts(self, *, initial=False):
         tree = self.tree
-        old = tree.selection()
-        tree.delete(*tree.get_children())
+        old = next(iter(tree.selection()), self.displayed_alert)
+        offset = tree.yview()[0]
+        previous = tree.get_children()
+        index = round(offset * len(previous))
+        first = previous[index] if 0 < index < len(previous) else None
+        tree.delete(*previous)
         self.alert_map = {}
-        matches = [
+        self.matching_alerts = matches = [
             r
             for r in self.active_alerts
             if self.alert_search.casefold() in (r["title"] + " " + r["body"]).casefold()
         ]
+        self.read_btn.configure(
+            text=tr("검색 결과 읽음") if self.alert_search else tr("전체 읽음"),
+            state="normal" if any(not r["read"] for r in matches) else "disabled",
+        )
+        self.clear_btn.configure(
+            text=tr("검색 결과 지우기") if self.alert_search else tr("모두 지우기"),
+            state="normal" if matches else "disabled",
+        )
         for group in group_alerts(matches, self.group):
             row = group[0]
+            # A matching arrival can change the first item in a group. Keep the
+            # open record as the target of individual actions until the user moves.
+            if self.group and old:
+                current = next((r for r in group if r["id"] == old), None)
+                if current is not None:
+                    group = [current] + [r for r in group if r is not current]
+                    row = current
             iid = row["id"]
             self.alert_map[iid] = group
             title = row["title"] or row["body"]
@@ -821,8 +1165,16 @@ class Dashboard:
             tree.insert(
                 "", "end", iid=iid, values=(flag, title, stamp_label(row["ts"])), tags=(tag,)
             )
-        if matches:
-            tree.selection_set(old[0] if old and tree.exists(old[0]) else tree.get_children()[0])
+        # Never read a row just because it arrived or a search hid the previous one.
+        selected = old if old and tree.exists(old) else None
+        if initial and matches and not old:
+            selected = tree.get_children()[0]
+        if selected:
+            tree.selection_set(selected)
+            tree.focus(selected)
+        if first and tree.exists(first):
+            offset = tree.index(first) / len(self.alert_map)
+        tree.yview_moveto(offset)
         self.alert_select()
 
     def alert_select(self, event=None):
@@ -832,6 +1184,7 @@ class Dashboard:
             item.destroy()
         selected = self.tree.selection()
         if not selected:
+            self.displayed_alert = None
             self.description("")
             return
         group = self.alert_map[selected[0]]
@@ -839,7 +1192,9 @@ class Dashboard:
         self.description(
             "\n\n".join(r["title"] + "  " + r["when"] + "\n" + r["body"] for r in group)
         )
-        if not row["read"] and not row.get("keep_unread"):
+        is_new_selection = self.displayed_alert != selected[0]
+        self.displayed_alert = selected[0]
+        if not row["read"] and is_new_selection:
             self.app.notifications.change("read", [row])
             row["read"] = True
             if all(r["read"] for r in group):
@@ -857,11 +1212,7 @@ class Dashboard:
                 self.action_row, tr(label), lambda a=action: self.alert_action(a, [row])
             ).pack(side="left")
 
-        def copy():
-            self.win.clipboard_clear()
-            self.win.clipboard_append(self.desc.get("1.0", "end-1c"))
-
-        self.button(self.action_row, tr("복사"), copy).pack(side="left")
+        self.button(self.action_row, tr("복사"), self.copy_selection).pack(side="left")
         target = notifications.run_target(row)
         if target and len(group) == 1:
 
@@ -877,18 +1228,16 @@ class Dashboard:
             self.button(self.action_row, tr("실행"), launch, True).pack(side="right")
 
     def alert_action(self, action, rows):
-        self.app.notifications.change(action, rows)
-        ids = {r["id"] for r in self.active_alerts}
-        self.active_alerts = [r for r in self.app.notifications.snapshot()[0] if r["id"] in ids]
-        for r in self.active_alerts:
-            if not r["read"]:
-                r["keep_unread"] = True
-        self.render_alerts()
+        if rows:
+            self.app.notifications.change(action, rows)
+            self.load_alerts()
 
     def clear_alerts(self):
-        rows = list(self.active_alerts)
+        rows = list(self.matching_alerts)
         if rows and messagebox.askyesno(
-            tr("모두 지우기"), tr("알림 {n}건을 목록에서 지울까요?", n=len(rows)), parent=self.win
+            tr("검색 결과 지우기") if self.alert_search else tr("모두 지우기"),
+            tr("알림 {n}건을 목록에서 지울까요?", n=len(rows)),
+            parent=self.win,
         ):
             self.alert_action("clear", rows)
 
@@ -926,7 +1275,7 @@ class Dashboard:
 
         line = row()
         self.label(line, tr("언어"), MUTED).pack(side="left", padx=(0, 6))
-        lang = ttk.Combobox(line, values=list(ui.LANGUAGES.values()), state="readonly", width=11)
+        lang = self.combo(line, values=list(ui.LANGUAGES.values()), state="readonly", width=11)
         lang.current(list(ui.LANGUAGES).index(ui.language))
         lang.pack(side="left")
 
@@ -936,7 +1285,7 @@ class Dashboard:
 
         lang.bind("<<ComboboxSelected>>", switch)
         self.label(line, tr("글자 크기"), MUTED).pack(side="left", padx=(16, 6))
-        size = ttk.Combobox(line, values=[9, 10, 11, 12], state="readonly", width=4)
+        size = self.combo(line, values=[9, 10, 11, 12], state="readonly", width=4)
         size.set(self.cfg.get("font_size", 10))
         size.pack(side="left")
         size.bind("<<ComboboxSelected>>", lambda e: self.commit(font_size=int(size.get())))
@@ -948,6 +1297,7 @@ class Dashboard:
         self.line(area)
         check(row(), "history_enabled", "사용 기록 저장 (이 PC에 93일 보관)")
         line = row()
+        self.destinations = {"alerts": line}
         self.label(line, tr("알림"), MUTED).pack(side="left", padx=(0, 10))
 
         def threshold(number, flag):
@@ -976,6 +1326,7 @@ class Dashboard:
         check(row(), "allow_translation", "스킬 설명을 Google 번역으로 전송")
         self.line(area)
         grid = self.frame(area, pady=6)
+        self.destinations["connections"] = grid
         for i, (title, weight) in enumerate(
             zip(("서비스", "연동 상태", "표시", "연동", "순서"), (23, 30, 13, 14, 20))
         ):
@@ -1036,7 +1387,7 @@ class Dashboard:
             profiles = self.cfg.get(key + "_profiles", {})
             names = ["", *profiles.keys()]
             cur = self.cfg.get(key + "_active", "")
-            choice = ttk.Combobox(
+            choice = self.combo(
                 line, values=[tr("기본 계정")] + names[1:], state="readonly", width=20
             )
             choice.current(names.index(cur) if cur in names else 0)
