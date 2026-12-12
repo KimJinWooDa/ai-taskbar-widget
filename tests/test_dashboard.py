@@ -119,19 +119,6 @@ class DashboardTests(unittest.TestCase):
         self.d.copy_usage()
         self.d.win.clipboard_clear.assert_not_called()
 
-    def test_settings_page_keys_leave_entry_navigation_alone(self):
-        self.d.scroller = mock.Mock()
-        event = SimpleNamespace(widget=mock.Mock(), keysym="End")
-        event.widget.winfo_class.return_value = "TCombobox"
-        self.d.scroll_key(event)
-        self.d.scroller.yview_moveto.assert_not_called()
-        event.widget.winfo_class.return_value = "Toplevel"
-        self.d.scroll_key(event)
-        self.d.scroller.yview_moveto.assert_called_once_with(1)
-        event.keysym = "Prior"
-        self.d.scroll_key(event)
-        self.d.scroller.yview_scroll.assert_called_once_with(-1, "pages")
-
     def test_escape_clears_search_before_closing(self):
         self.d.tab = "스킬"
         self.d.search_entry = mock.Mock()
@@ -154,13 +141,12 @@ class DashboardTests(unittest.TestCase):
             chart.assert_called_once_with()
             close.assert_not_called()
 
-    def test_tab_shortcuts_do_not_rebuild_the_active_tab(self):
+    def test_escape_closes_settings_even_when_a_chart_was_open_in_usage(self):
         self.d.tab = "설정"
-        with mock.patch.object(self.d, "show") as show:
-            self.assertEqual(self.d.switch_tab("설정"), "break")
-            show.assert_not_called()
-            self.d.switch_tab("알림")
-            show.assert_called_once_with("알림")
+        self.d.chart = ("codex", "5시간")
+        with mock.patch.object(self.d, "close") as close:
+            self.assertEqual(self.d.escape(), "break")
+            close.assert_called_once_with()
 
     def test_settings_scroll_retained_and_links_use_their_own_destination(self):
         self.d.tab = "설정"
@@ -191,18 +177,10 @@ class DashboardTests(unittest.TestCase):
         self.d.refresh()
         self.app.refresh_usage.assert_called_once_with()
 
-    def test_tree_copy_uses_selected_name_or_alert_body_only(self):
-        self.d.tree.selection.return_value = ("codex|example",)
-        self.d.tab = "스킬"
-        self.d.copy_selection()
-        self.d.win.clipboard_append.assert_called_once_with("example")
-        self.d.tab = "알림"
-        self.d.desc.get.return_value = "one alert"
-        self.d.copy_selection()
-        self.d.win.clipboard_append.assert_called_with("one alert")
-        self.d.tree.selection.return_value = ()
-        self.d.copy_selection()
-        self.assertEqual(self.d.win.clipboard_clear.call_count, 2)
+    def test_button_copy_preserves_multiline_alert_text(self):
+        self.assertTrue(self.d.copy_text("Build\nRun 7"))
+        self.d.win.clipboard_clear.assert_called_once_with()
+        self.d.win.clipboard_append.assert_called_once_with("Build\nRun 7")
 
     def test_no_replacement_of_selected_text_during_idle_tick(self):
         self.d.desc.get.return_value = "same"

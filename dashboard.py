@@ -265,21 +265,7 @@ class Dashboard:
             window_layout.position_dashboard(self.bar, win, self.cfg.get("dashboard_bounds"))
             win.protocol("WM_DELETE_WINDOW", self.close)
             win.bind("<Escape>", self.escape)
-            win.bind("<Control-f>", lambda e: self.focus_search())
             win.bind("<MouseWheel>", self.scroll)
-            for key in ("Prior", "Next", "Home", "End"):
-                win.bind(f"<{key}>", self.scroll_key)
-            for key in ("<F5>", "<Control-r>"):
-                win.bind(key, lambda e: self.refresh())
-            for index, key in enumerate(TABS, 1):
-                win.bind(f"<Control-Key-{index}>", lambda e, t=key: self.switch_tab(t))
-            for key, direction in (("<Control-Tab>", 1), ("<Control-Shift-Tab>", -1)):
-                win.bind(
-                    key,
-                    lambda e, step=direction: self.switch_tab(
-                        TABS[(TABS.index(self.tab) + step) % len(TABS)]
-                    ),
-                )
             win.configure(highlightthickness=1, highlightbackground="#cbd0d7")
             style = ttk.Style(win)
             style.configure(
@@ -332,11 +318,6 @@ class Dashboard:
             self.win.focus_force()
         else:
             self.win.focus_set()
-
-    def switch_tab(self, tab):
-        if self.tab != tab:
-            self.show(tab)
-        return "break"
 
     def escape(self, event=None):
         if self.search_entry and self.search_entry.get():
@@ -396,29 +377,9 @@ class Dashboard:
             window_layout.position_dashboard(self.bar, self.win, None)
         return "break"
 
-    def focus_search(self):
-        if self.search_entry:
-            self.search_entry.focus_set()
-            self.search_entry.select_range(0, "end")
-        return "break"
-
     def scroll(self, event):
         if self.scroller and event.widget.winfo_class() not in ("Text", "Treeview", "TCombobox"):
             self.scroller.yview_scroll(-1 if event.delta > 0 else 1, "units")
-
-    def scroll_key(self, event):
-        if not self.scroller or event.widget.winfo_class() in (
-            "TCombobox",
-            "Entry",
-            "TEntry",
-            "Text",
-        ):
-            return
-        if event.keysym in ("Home", "End"):
-            self.scroller.yview_moveto(0 if event.keysym == "Home" else 1)
-        else:
-            self.scroller.yview_scroll(-1 if event.keysym == "Prior" else 1, "pages")
-        return "break"
 
     def combo(self, parent, **kwargs):
         # A wheel gesture over a closed list must not switch accounts or languages.
@@ -759,18 +720,6 @@ class Dashboard:
 
         text.trace_add("write", change)
 
-        def select_result(event):
-            items = self.tree.get_children()
-            if items:
-                self.tree.selection_set(items[0])
-                self.tree.focus(items[0])
-                self.tree.see(items[0])
-                self.tree.focus_set()
-            return "break"
-
-        self.search_entry.bind("<Down>", select_result)
-        self.search_entry.bind("<Return>", select_result)
-
     def table(self, columns):
         box = tk.Frame(self.body, bg=PAPER)
         box.pack(fill="both", expand=True, pady=self.px(6))
@@ -865,7 +814,6 @@ class Dashboard:
             self.tree.heading(key, command=sort)
         self.tree.bind("<<TreeviewSelect>>", self.skill_select)
         self.tree.bind("<Button-3>", self.skill_context)
-        self.tree.bind("<Control-c>", self.copy_selection)
         self.render_skills()
 
     def render_skills(self):
@@ -989,16 +937,6 @@ class Dashboard:
 
         threading.Thread(target=translate, daemon=True).start()
 
-    def copy_selection(self, event=None):
-        if self.tree.selection():
-            text = (
-                self.tree.selection()[0].split("|", 1)[1]
-                if self.tab == "스킬"
-                else self.desc.get("1.0", "end-1c")
-            )
-            self.copy_text(text)
-        return "break"
-
     def skill_context(self, event):
         iid = self.tree.identify_row(event.y)
         if not iid:
@@ -1107,7 +1045,6 @@ class Dashboard:
         self.desc.pack(side="bottom", fill="x", pady=5)
         self.table([("flag", "알림", 83), ("title", "제목", 255), ("time", "받은 시각", 130)])
         self.tree.bind("<<TreeviewSelect>>", self.alert_select)
-        self.tree.bind("<Control-c>", self.copy_selection)
         self.load_alerts(initial="알림" not in self.positions and not self.alert_search)
 
     def load_alerts(self, *, force=False, initial=False):
@@ -1212,7 +1149,9 @@ class Dashboard:
                 self.action_row, tr(label), lambda a=action: self.alert_action(a, [row])
             ).pack(side="left")
 
-        self.button(self.action_row, tr("복사"), self.copy_selection).pack(side="left")
+        self.button(
+            self.action_row, tr("복사"), lambda: self.copy_text(self.desc.get("1.0", "end-1c"))
+        ).pack(side="left")
         target = notifications.run_target(row)
         if target and len(group) == 1:
 

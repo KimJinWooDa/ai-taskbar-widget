@@ -266,10 +266,6 @@ STRINGS = {
         "The widget remembers the window position and size. Changing which limits are shown keeps your place in Settings.",
         "ウィンドウの位置とサイズを記憶します。表示項目を変更しても設定画面が先頭に戻らなくなりました。",
     ),
-    "`Ctrl+1`부터 `Ctrl+4`로 탭을 이동하고 `F5`로 현재 탭을 새로고칠 수 있습니다.": (
-        "Use `Ctrl+1` through `Ctrl+4` to switch tabs and `F5` to refresh the current tab.",
-        "`Ctrl+1` から `Ctrl+4` でタブを切り替え、`F5` で現在のタブを更新できます。",
-    ),
     "알림 목록을 열어 둔 동안 새 알림이 표시됩니다. 검색 중에는 검색 결과만 읽음으로 표시하거나 지울 수 있습니다.": (
         "New alerts appear while the list is open. During a search, bulk actions only mark or clear matching alerts.",
         "通知一覧を開いたまま新しい通知を確認できます。検索中の一括既読と削除は検索結果だけに適用されます。",
