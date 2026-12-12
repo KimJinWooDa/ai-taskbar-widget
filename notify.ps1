@@ -9,13 +9,7 @@
 # 쓰는 법 (루틴 지시문 끝에 이 한 줄을 넣는다):
 #   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude\scheduled-tasks\notify.ps1" -Title "제목" -Message "한 줄 결과"
 #
-# 로그 형식 — 위젯이 읽는 계약이다:
-#   [yyyy-MM-dd HH:mm:ss] 제목 | 본문
-#   [yyyy-MM-dd HH:mm:ss] 제목 | 본문 |run:C:\경로\할것.bat   (-Run 을 준 경우)
-#   제목에는 파이프(|)를 쓰지 않는다. 본문에는 써도 된다.
-#   기본 위치: %USERPROFILE%\.claude\scheduled-tasks\notifications.log
-#   (CLAUDE_NOTIFY_LOG 환경변수로 옮길 수 있다. 위젯도 같은 변수를 본다.)
-#
+# JSON Lines v2. Each record has its own ID and optional launch target.
 # 이 파일은 UTF-8 BOM으로 저장해야 한다. BOM이 없으면 Windows PowerShell 5.1이
 # 한글 주석을 CP949로 오독해 엉뚱한 위치에서 파스 에러가 난다.
 
@@ -25,7 +19,8 @@ param(
     # 사람이 뭔가 실행해야 끝나는 알림이면 그 대상의 전체 경로를 넘긴다.
     # 그러면 위젯의 알림 목록에 [실행] 버튼이 붙는다. 위젯은 '있는 절대경로'만
     # 인정하고 확인을 받은 뒤 탐색기처럼 열 뿐이라, 명령줄은 넘길 수 없다.
-    [string]$Run
+    [string]$Run,
+    [ValidateSet("ok","error","")][string]$Status = ""
 )
 
 $ErrorActionPreference = 'Continue'
@@ -44,21 +39,15 @@ $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 $Title = ($Title -replace '[\r\n]+', ' ').Trim() -replace '\|', '/'
 $Message = ($Message -replace '[\r\n]+', ' ').Trim()
 
-# 실행 대상은 맨 끝에 "|run:<경로>"로 붙인다. 경로에는 파이프를 못 쓰므로
-# 본문에 파이프가 섞여도 경계가 안 흔들린다.
-$runSuffix = ''
-if ($Run) {
-    $runPath = ($Run -replace '[\r\n|]+', ' ').Trim().Trim('"')
-    if ($runPath) {
-        if (-not (Test-Path -LiteralPath $runPath)) {
-            # 막지는 않는다 — 알림이 온 뒤에 만들어지는 파일도 있다. 다만
-            # 위젯은 실행 시점에 없으면 버튼을 안 보여주므로 알려는 준다.
-            Write-Output "RUN_TARGET_MISSING: $runPath"
-        }
-        $runSuffix = " |run:$runPath"
-    }
+$record = [ordered]@{
+    v = 2
+    id = [guid]::NewGuid().ToString('N')
+    when = $stamp
+    title = $Title
+    body = $Message
+    run = if ($Run) { ($Run -replace '[\r\n|]+', ' ').Trim().Trim('"') } else { '' }
+    status = $Status
 }
-
 # 로그가 무한정 자라지 않게 한다. 위젯은 파일이 바뀔 때마다 전체를 다시 읽으므로
 # 길이가 곧 읽기 비용이다. 평상시 알림 빈도로는 몇 년을 써도 안 걸리는 한도지만,
 # 고빈도 루틴을 붙인 사용자에게도 상한이 있어야 한다.
@@ -71,17 +60,64 @@ try {
     if ($dir -and -not (Test-Path $dir)) {
         New-Item -ItemType Directory -Force $dir | Out-Null
     }
-    Add-Content -Path $logPath -Value "[$stamp] $Title | $Message$runSuffix" -Encoding UTF8
-
-    $lines = @(Get-Content -LiteralPath $logPath -Encoding UTF8)
-    if ($lines.Count -gt $MaxLines) {
-        $tail = $lines[($lines.Count - $KeepLines)..($lines.Count - 1)]
-        Set-Content -LiteralPath $logPath -Value $tail -Encoding UTF8
+    $mutex = New-Object Threading.Mutex($false, 'Local\AITaskbarWidgetAlerts')
+    $locked = $false
+    try {
+        try { $locked = $mutex.WaitOne(5000) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (-not $locked) { throw 'Notification log busy' }
+        $json = ConvertTo-Json -InputObject $record -Compress
+        $lines = if (Test-Path -LiteralPath $logPath) {
+            [IO.File]::ReadAllLines($logPath, [Text.Encoding]::UTF8)
+        }
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        if (@($lines).Count -ge $MaxLines) {
+            $tail = @($lines[($lines.Count - $KeepLines + 1)..($lines.Count - 1)]) + $json
+            $tmp = "$logPath.$PID.tmp"
+            [IO.File]::WriteAllLines($tmp, [string[]]$tail, $utf8)
+            [IO.File]::Replace($tmp, $logPath, "$tmp.bak")
+            Remove-Item -LiteralPath "$tmp.bak" -ErrorAction SilentlyContinue
+        } else {
+            [IO.File]::AppendAllText($logPath, "$json`r`n", $utf8)
+        }
+    } finally {
+        if ($locked) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
     }
 } catch {
     Write-Output "LOG_FAILED: $($_.Exception.Message)"
+    exit 1
 }
 
+if ($env:WIDGET_TEST_NO_TOAST -eq '1') { return }
+$ok = '확인'
+try {
+    $config = Join-Path $env:APPDATA 'ClaudeUsageWidget\config.json'
+    if (Test-Path -LiteralPath $config) {
+        $settings = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($settings.quiet) { return }
+        if ($settings.language -eq 'en') { $ok = 'OK' }
+        if ($settings.language -eq 'ja') { $ok = '確認' }
+        if ($settings.quiet_fullscreen -ne $false) {
+            if (-not ('Widget.ShellState' -as [type])) {
+                Add-Type -Namespace Widget -Name ShellState -MemberDefinition '
+                    [System.Runtime.InteropServices.DllImport("shell32.dll")]
+                    public static extern int SHQueryUserNotificationState(out int state);
+                ' -ErrorAction Stop
+            }
+            $mode = 0
+            if ([Widget.ShellState]::SHQueryUserNotificationState([ref]$mode) -eq 0 -and
+                $mode -in @(2,3,4,6)) { return }
+        }
+    }
+} catch {}
+$state = if ($env:CLAUDE_NOTIFY_STATE) { $env:CLAUDE_NOTIFY_STATE } else { Join-Path $env:APPDATA 'ClaudeUsageWidget\notifications-read.json' }
+if (Test-Path -LiteralPath $state) {
+    try {
+        $prefs = Get-Content -LiteralPath $state -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prefs.muted -ccontains $Title) { return }
+    } catch {}
+}
 # 2) 윈도우 알림.
 try {
     [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -104,7 +140,7 @@ try {
     </binding>
   </visual>
   <actions>
-    <action content="확인" arguments="dismiss" activationType="background"/>
+    <action content="$ok" arguments="dismiss" activationType="background"/>
   </actions>
 </toast>
 "@

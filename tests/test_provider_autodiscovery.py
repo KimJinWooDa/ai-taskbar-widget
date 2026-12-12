@@ -120,7 +120,14 @@ class ProviderRegistryTests(unittest.TestCase):
         for name in ("_visible_usage_providers", "_provider_menu_visible"):
             setattr(app, name,
                     types.MethodType(getattr(widget.TrayApp, name), app))
-        app.stop_evt.is_set.side_effect = [False, True]
+        app.stop_evt.is_set.side_effect = [False, False, True]
+        app.provider_wake = {"copilot": mock.Mock()}
+        app.network_slots = mock.MagicMock()
+        app.cfg = {}
+        app.provider_status = {}
+        app._read_provider = types.MethodType(widget.TrayApp._read_provider, app)
+        app._record_usage = mock.Mock()
+        app.q = mock.Mock()
         snap = {"windows": [{"pct": 25, "label": "프리미엄",
                              "minutes": None, "resets_at": None}],
                 "ts": time.time()}
@@ -129,7 +136,7 @@ class ProviderRegistryTests(unittest.TestCase):
                 mock.patch.object(widget, "copilot_usage_api", return_value=snap), \
                 mock.patch.object(widget, "opencode_usage_api") as opencode, \
                 mock.patch.object(widget, "kimi_usage_api") as kimi:
-            widget.TrayApp._skill_loop(app)
+            widget.TrayApp._provider_loop(app, widget.PROVIDER_BY_KEY["copilot"])
         self.assertEqual(app.copilot_usage, snap)
         opencode.assert_not_called()
         kimi.assert_not_called()

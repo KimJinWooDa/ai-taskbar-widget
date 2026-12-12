@@ -1,51 +1,62 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param([switch]$RemovePrivateData)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'setup-common.ps1')
 
-$installDir = Join-Path $env:LOCALAPPDATA "AI-Skill-Widget"
-$startupVbs = Join-Path $env:APPDATA `
-    "Microsoft\Windows\Start Menu\Programs\Startup\AI-Skill-Widget.vbs"
-$settingsPath = Join-Path $env:USERPROFILE ".claude\settings.json"
-
-Get-Process -Name "AI-Skill-Widget" -ErrorAction SilentlyContinue |
-    Stop-Process -Force -ErrorAction SilentlyContinue
-Remove-Item $startupVbs -Force -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName "AI Taskbar Widget" `
-    -Confirm:$false -ErrorAction SilentlyContinue
-
-if (Test-Path $settingsPath) {
-    $settings = Get-Content $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($settings.PSObject.Properties["hooks"]) {
-        foreach ($eventName in @("PreToolUse", "UserPromptExpansion",
-                                 "SessionStart")) {
+# Validate settings before stopping the widget. Only remove commands installed here.
+if (Test-Path -LiteralPath $settingsPath) {
+    $settingsHash = (Get-FileHash -LiteralPath $settingsPath).Hash
+    $settings = Get-WidgetSettings
+    $changed = $false
+    if ($settings.PSObject.Properties['hooks']) {
+        foreach ($eventName in @('PreToolUse','UserPromptExpansion','SessionStart')) {
             $prop = $settings.hooks.PSObject.Properties[$eventName]
             if (-not $prop) { continue }
             $kept = @()
             foreach ($group in @($prop.Value)) {
                 $handlers = @($group.hooks | Where-Object {
-                    $_.command -notlike "*SkillEventHook*--client claude*" -and
-                    $_.command -notlike "*AI-Skill-Widget.exe*"
+                    -not (Test-WidgetCommand $eventName $_.command)
                 })
+                if ($handlers.Count -eq @($group.hooks).Count) { $kept += $group; continue }
+                $changed = $true
                 if ($handlers.Count) {
                     $group.hooks = $handlers
                     $kept += $group
                 }
             }
-            $settings.hooks | Add-Member -MemberType NoteProperty `
-                -Name $eventName -Value @($kept) -Force
+            $prop.Value = @($kept)
         }
-        $json = $settings | ConvertTo-Json -Depth 30
-        [IO.File]::WriteAllText(
-            $settingsPath, $json, (New-Object Text.UTF8Encoding $false)
-        )
+    }
+    if ($changed) { Save-WidgetSettings $settings $settingsHash }
+}
+
+Unregister-ScheduledTask -TaskName $widgetTask -Confirm:$false -ErrorAction SilentlyContinue
+$running = @(Get-WidgetProcess)
+if ($running.Count) {
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+}
+foreach ($file in @($startupVbs,(Join-Path $startupDir 'ClaudeUsageWidget.vbs'))) {
+    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+}
+foreach ($file in @($widget,$hook)) {
+    foreach ($suffix in @('', '.old', '.new', '.ready', '.pending')) {
+        $target = $file + $suffix
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
     }
 }
-
-if (([IO.Path]::GetFullPath($installDir)) -ne
-        ([IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "AI-Skill-Widget")))) {
-    throw "제거 경로 검증 실패: $installDir"
+if ((Test-Path -LiteralPath $installDir) -and -not (Get-ChildItem -LiteralPath $installDir -Force)) {
+    [IO.Directory]::Delete($installDir)
 }
-if (Test-Path $installDir) {
-    Remove-Item $installDir -Recurse -Force
+if (Test-WidgetWriter) {
+    foreach ($file in @($writer,$marker)) {
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+    }
 }
-
-Write-Host "앱, 시작 프로그램, Claude 훅을 제거했습니다."
-Write-Host "사용 기록 DB는 %APPDATA%\ClaudeUsageWidget\skill-usage.db 에 남겨뒀습니다."
+if ($RemovePrivateData) {
+    foreach ($name in @('config.json','widget.log','last-usage.json','notifications-read.json',
+                         'usage-history.db','usage-history.db-wal','usage-history.db-shm','usage-history.db-journal')) {
+        $target = Join-Path $dataDir $name
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+    }
+}
+Write-Host (Get-SetupText '앱을 제거했습니다. 스킬 기록은 보관했습니다.' 'Widget removed. Skill history was kept.' 'ウィジェットを削除しました。スキル履歴は保持されます。')

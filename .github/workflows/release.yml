@@ -1,7 +1,4 @@
-# v* 태그를 푸시하면 EXE를 빌드해 GitHub 릴리스에 첨부한다.
-# 위젯(3.16.0+)은 releases/latest 를 6시간마다 확인해 스스로 교체하므로,
-# 배포는 [버전·CHANGELOG 갱신 → 커밋 → 태그 푸시] 로 끝난다:
-#   git tag v3.21.2 && git push origin main --tags
+# Build and publish only the requested version tag.
 name: release
 
 on:
@@ -19,9 +16,9 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.9"
 
-      - name: 태그·코드·패치노트 버전 일치 확인
+      - name: 태그, 코드, 패치노트 버전 일치 확인
         if: github.ref_type == 'tag'
         shell: pwsh
         run: |
@@ -44,6 +41,9 @@ jobs:
         shell: pwsh
         run: .\build.ps1
 
+      - name: 배포 파일 실행 검사
+        run: python tests/smoke_build.py
+
       - name: 패치노트 추출 (CHANGELOG 최신 항목)
         shell: pwsh
         run: |
@@ -54,6 +54,7 @@ jobs:
       - name: 릴리스 생성 + EXE 첨부
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             dist/AI-Skill-Widget.exe
             dist/SkillEventHook.exe

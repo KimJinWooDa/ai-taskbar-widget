@@ -66,22 +66,20 @@ class UpdatePanelClickTests(unittest.TestCase):
         bar._save_pos(self._event())
         bar._toggle_details.assert_called_once_with()
 
-    def test_only_update_presence_disables_native_click_through(self):
+    def test_locked_bar_keeps_native_click_through_with_only_update_hitbox(self):
         bar = self._bar()
+        bar._shown = True
+        bar._update_hitbox = mock.Mock()
         user32 = widget.ctypes.windll.user32
         with mock.patch.object(user32, "GetParent", return_value=42), \
-                mock.patch.object(user32, "GetWindowLongW", return_value=0x20), \
-                mock.patch.object(user32, "SetWindowLongW") as set_style:
-            bar._apply_lock()
-        style = set_style.call_args.args[2]
-        self.assertEqual(style & 0x20, 0)
-        with mock.patch.object(user32, "GetParent", return_value=42), \
                 mock.patch.object(user32, "GetWindowLongW", return_value=0), \
+                mock.patch.object(user32, "SetLayeredWindowAttributes"), \
                 mock.patch.object(user32, "SetWindowLongW") as set_style:
-            bar._update_mode.return_value = None
-            bar._apply_lock()
-        style = set_style.call_args.args[2]
-        self.assertEqual(style & 0x20, 0x20)
+            for mode in ("installed", "available", None):
+                bar._update_mode.return_value = mode
+                bar._apply_lock()
+                self.assertEqual(set_style.call_args.args[2] & 0x80020, 0x80020)
+                bar._update_hitbox.assert_called_with(mode is not None)
 
 
 if __name__ == "__main__":

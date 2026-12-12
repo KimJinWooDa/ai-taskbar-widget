@@ -21,6 +21,9 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import math
+import heapq
+from functools import lru_cache
 import os
 import re
 import shutil
@@ -40,7 +43,9 @@ log = logging.getLogger(__name__)
 HOME = Path.home()
 APPDATA_DIR = Path(os.environ.get("APPDATA", HOME)) / "ClaudeUsageWidget"
 DB_PATH = Path(os.environ.get("SKILL_TRACKER_DB", APPDATA_DIR / "skill-usage.db"))
-CODEX_SESSIONS = HOME / ".codex" / "sessions"
+CODEX_DIR = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+CODEX_SESSIONS = CODEX_DIR / "sessions"
+_scan_lock = threading.RLock()
 INBOX_NAME = "skill-events.jsonl"
 INBOX_ROTATE_BYTES = 256 * 1024     # fully ingested inboxes past this are recycled
 # Where MSIX containers redirect new %APPDATA% files (see module docstring).
@@ -52,7 +57,7 @@ PACKAGES_DIR = (
     else None)
 
 _SKILL_PATH_RE = re.compile(
-    r"(?:^|[\\/])skills[\\/](?P<name>[^\\/\s\"']+)[\\/]SKILL\.md",
+    r"(?:^|[\\/])skills[\\/](?:[^\\/\s\"']+[\\/]){0,4}(?P<name>[^\\/\s\"']+)[\\/]SKILL\.md",
     re.IGNORECASE,
 )
 _EXPLICIT_CODEX_RE = re.compile(r"(?<![\w$])\$([A-Za-z0-9_.:-]+)")
@@ -155,12 +160,11 @@ _CORRUPT_MARKERS = ("malformed", "not a database", "file is encrypted")
 
 def _apply_schema(con: sqlite3.Connection) -> None:
     con.executescript(_SCHEMA)
-    try:
-        con.execute(
-            "ALTER TABLE file_state ADD COLUMN turn_offset INTEGER NOT NULL DEFAULT 0"
-        )
-    except sqlite3.OperationalError:
-        pass
+    columns = {row[1] for row in con.execute("PRAGMA table_info(file_state)")}
+    if "turn_offset" not in columns:
+        con.execute("ALTER TABLE file_state ADD COLUMN turn_offset INTEGER NOT NULL DEFAULT 0")
+    if "explicit" not in columns:
+        con.execute("ALTER TABLE file_state ADD COLUMN explicit TEXT NOT NULL DEFAULT '[]'")
 
 
 def _connect() -> sqlite3.Connection:
@@ -170,7 +174,7 @@ def _connect() -> sqlite3.Connection:
     try:
         con.execute("PRAGMA busy_timeout=2000")
         key = str(DB_PATH)
-        if key not in _SCHEMA_READY:
+        if key not in _SCHEMA_READY or DB_PATH.stat().st_size == 0:
             con.execute("PRAGMA journal_mode=WAL")
             _apply_schema(con)
             _SCHEMA_READY.add(key)
@@ -257,7 +261,17 @@ def record_event(
 
 def _skill_name(path: Path) -> str:
     try:
-        head = path.read_text(encoding="utf-8", errors="replace")[:8192]
+        st = path.stat()
+        return _read_name(path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return path.parent.name
+
+
+@lru_cache(maxsize=4096)
+def _read_name(path, mtime, size):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            head = f.read(8192)
         match = _FRONTMATTER_NAME_RE.search(head)
         if match:
             return match.group(1).strip()
@@ -274,8 +288,8 @@ def _roots() -> dict[str, tuple[tuple[Path, str], ...]]:
         ),
         "codex": (
             (HOME / ".agents" / "skills", "사용자"),
-            (HOME / ".codex" / "skills", "Codex"),
-            (HOME / ".codex" / "plugins" / "cache", "플러그인"),
+            (CODEX_DIR / "skills", "Codex"),
+            (CODEX_DIR / "plugins" / "cache", "플러그인"),
         ),
     }
 
@@ -349,7 +363,7 @@ def _message_text(payload: dict) -> str:
     if isinstance(content, str):
         return content
     bits = []
-    for item in content or []:
+    for item in content if isinstance(content, list) else []:
         if isinstance(item, dict):
             value = item.get("text") or item.get("input_text")
             if isinstance(value, str):
@@ -369,6 +383,8 @@ def _parse_codex_line(
         obj = json.loads(line)
     except (json.JSONDecodeError, TypeError):
         return 0
+    if not isinstance(obj, dict):
+        return 0
     payload = obj.get("payload") or {}
     if not isinstance(payload, dict):
         return 0
@@ -380,7 +396,7 @@ def _parse_codex_line(
             happened_at = dt.datetime.fromisoformat(
                 stamp.replace("Z", "+00:00")
             ).timestamp()
-        except ValueError:
+        except (ValueError, OSError, OverflowError):
             pass
     ptype = payload.get("type")
     if obj.get("type") == "response_item" and ptype == "message" \
@@ -407,6 +423,8 @@ def _parse_codex_line(
         name = payload.get("name") or payload.get("skill")
         if isinstance(name, str):
             skill = name.lower()
+            if skill in context["explicit"]:
+                return 0
             context["explicit"].add(skill)
             return int(
                 record_event(
@@ -470,25 +488,38 @@ def _recent_jsonl(root: Path, limit: int) -> list[tuple[float, int, Path]]:
                         continue
         except OSError:
             continue
-    found.sort(key=lambda item: item[0], reverse=True)
-    return found[:limit]
+    return heapq.nlargest(limit, found, key=lambda item: item[0])
 
 
 def _save_offset(con: sqlite3.Connection, path: str, offset: int,
-                 turn_offset: int = 0) -> None:
+                 turn_offset: int = 0, explicit=()) -> None:
     con.execute(
         """
-        INSERT INTO file_state(path, offset, updated_at, turn_offset)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO file_state(path, offset, updated_at, turn_offset, explicit)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
             offset=excluded.offset, updated_at=excluded.updated_at,
-            turn_offset=excluded.turn_offset
+            turn_offset=excluded.turn_offset, explicit=excluded.explicit
         """,
-        (path, offset, time.time(), turn_offset),
+        (path, offset, time.time(), turn_offset, json.dumps(sorted(explicit))),
     )
 
 
+def rescan_codex():
+    """Manual recovery is additive. Keep the original event ledger and a backup."""
+    with _scan_lock:
+        backup = DB_PATH.with_name(f"{DB_PATH.name}.before-rescan-{time.time_ns()}")
+        with closing(_connect()) as con, closing(sqlite3.connect(backup)) as copy:
+            con.backup(copy)
+        return _scan_sessions(2**31, 2**63, rescan=True), backup
+
+
 def scan_codex_sessions(limit: int = 24, initial_bytes: int = 8 * 1024 * 1024) -> int:
+    with _scan_lock:
+        return _scan_sessions(limit, initial_bytes)
+
+
+def _scan_sessions(limit, initial_bytes, rescan=False):
     """Incrementally scan recent rollouts; reads at most ``initial_bytes`` per new file.
 
     Files whose size still equals the stored offset are skipped without being
@@ -516,28 +547,40 @@ def scan_codex_sessions(limit: int = 24, initial_bytes: int = 8 * 1024 * 1024) -
         for _mtime, size, path in recent:
             try:
                 state = con.execute(
-                    "SELECT offset, turn_offset FROM file_state WHERE path=?",
+                    "SELECT offset, turn_offset, explicit FROM file_state WHERE path=?",
                     (str(path),)
                 ).fetchone()
+                if rescan or (state and int(state["offset"]) > size):
+                    state = None
                 if state and int(state["offset"]) == size:
                     continue            # nothing new since the last scan
                 start = int(state["offset"]) if state else max(0, size - initial_bytes)
-                if start > size:
-                    start = 0
+                try:
+                    explicit = set(json.loads(state["explicit"])) if state else set()
+                except (TypeError, ValueError):
+                    explicit = set()
                 context = {
-                    "explicit": set(),
+                    "explicit": explicit,
                     "turn_offset": int(state["turn_offset"]) if state else start,
                 }
                 found = 0
                 with con:   # this file's events and its new offset commit together
                     with path.open("rb") as src:
-                        src.seek(start)
                         if start:
-                            src.readline()  # discard a partial JSONL record
+                            src.seek(start - 1)
+                            if src.read(1) != b"\n":
+                                if state:
+                                    # Older versions saved positions inside partial lines.
+                                    src.seek(max(0, start - initial_bytes))
+                                    head = src.read(min(start, initial_bytes))
+                                    src.seek(start - len(head) + head.rfind(b"\n") + 1)
+                                else:
+                                    src.readline()  # initial tail cut through a line
                         while True:
                             pos = src.tell()
                             raw = src.readline()
-                            if not raw:
+                            if not raw.endswith(b"\n"):
+                                src.seek(pos)
                                 break
                             found += _parse_codex_line(
                                 raw.decode("utf-8", "replace"),
@@ -548,7 +591,7 @@ def scan_codex_sessions(limit: int = 24, initial_bytes: int = 8 * 1024 * 1024) -
                                 con=con,
                             )
                         end = src.tell()
-                    _save_offset(con, str(path), end, context["turn_offset"])
+                    _save_offset(con, str(path), end, context["turn_offset"], context["explicit"])
                 added += found
             except (OSError, sqlite3.Error) as e:
                 _note_db_error(e)
@@ -563,9 +606,9 @@ def _start_of_today() -> float:
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
-def usage_rows(client: str | None = None) -> list[dict]:
+def usage_rows(client: str | None = None, since: float = 0) -> list[dict]:
     """Return every installed/observed skill with all-time and today counters."""
-    params: list[object] = [_start_of_today()]
+    params: list[object] = [_start_of_today(), since]
     client_sql = ""
     if client:
         client_sql = "WHERE client = ?"
@@ -589,7 +632,7 @@ def usage_rows(client: str | None = None) -> list[dict]:
                    SUM(happened_at >= ?) AS today_count,
                    COUNT(*) AS total_count,
                    MAX(happened_at) AS last_used
-            FROM events GROUP BY client, skill
+            FROM events WHERE happened_at >= ? GROUP BY client, skill
         )
         SELECT n.client, n.name,
                COALESCE(i.copies, 0) AS copies,
@@ -778,8 +821,9 @@ def _pad_to_header(path: Path) -> None:
         if head[24:28] != head[92:96]:  # header page count is not trustworthy
             return
         size = f.seek(0, os.SEEK_END)
-        if page and count and size < count * page:
-            f.write(b"\x00" * (count * page - size))
+        if (512 <= page <= 65536 and page & (page - 1) == 0
+                and 0 < count * page - size <= 16 * 1024 * 1024):
+            f.truncate(count * page)
 
 
 def _salvage(path: Path) -> dict[str, list[tuple]]:
@@ -903,7 +947,7 @@ def _ingest_lines(con: sqlite3.Connection, blob: bytes) -> int:
                                     str(item["m"]))
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
-        if norm is None or len(norm[1]) > 128 \
+        if not math.isfinite(ts) or not 0 < ts < 253402214400 or norm is None or len(norm[1]) > 128 \
                 or not re.fullmatch(r"[0-9a-f]{64}", eid):
             continue
         added += int(_insert_event(
@@ -1040,14 +1084,15 @@ class TrackerService:
             check_database()
         self._repair_if_needed(now)
         changed = False
-        if force or now - self._inventory_at >= 60:
+        if force or now - self._inventory_at >= 300:
             refresh_inventory()
+            self._desc_cache.clear()
             self._inventory_at = now
             changed = True
         if ingest_inbox():
             changed = True
         clients = running_clients()
-        if "codex" in clients and (force or now - self._scan_at >= 3):
+        if "codex" in clients and (force or now - self._scan_at >= 8):
             if scan_codex_sessions():
                 changed = True
             self._scan_at = now
@@ -1067,6 +1112,22 @@ class TrackerService:
             return self._clients, dict(self._summary), list(self._rows)
 
 
+def _slash_identity(payload):
+    for key in ("turn_id", "request_id", "message_id", "uuid", "timestamp"):
+        if payload.get(key):
+            return f"{key}:{payload[key]}"
+    path = payload.get("transcript_path")
+    if isinstance(path, str):
+        try:
+            stat = Path(path).stat()
+            return f"{stat.st_size}:{stat.st_mtime_ns}"
+        except OSError:
+            pass
+    # Hook deliveries lacking turn or transcript metadata are distinct invocations.
+    # Re-ingesting the same queued record still deduplicates via its stored ID.
+    return f"delivery:{time.time_ns()}"
+
+
 def hook_events(client: str, payload: dict) -> list[dict]:
     """Skill events in a Claude/Codex hook payload, reduced to what is kept.
 
@@ -1079,6 +1140,8 @@ def hook_events(client: str, payload: dict) -> list[dict]:
     if client == "claude" and event == "PreToolUse" \
             and payload.get("tool_name") == "Skill":
         tool_input = payload.get("tool_input") or {}
+        if not isinstance(tool_input, dict):
+            return []
         name = tool_input.get("skill") or tool_input.get("name") \
             or tool_input.get("command")
         if isinstance(name, str):
@@ -1090,9 +1153,11 @@ def hook_events(client: str, payload: dict) -> list[dict]:
         if isinstance(name, str):
             found.append((
                 "claude", name, "manual", "hook-slash",
-                f"{payload.get('prompt', '')}:{payload.get('command_args', '')}"))
+                _slash_identity(payload)))
     if client == "codex" and event == "UserPromptSubmit":
         prompt = payload.get("prompt") or ""
+        if not isinstance(prompt,str):
+            return []
         for name in _EXPLICIT_CODEX_RE.findall(prompt):
             found.append(("codex", name, "manual", "hook-explicit",
                           f"{payload.get('turn_id', '')}:{name}"))

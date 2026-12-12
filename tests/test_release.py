@@ -412,9 +412,9 @@ class VersionLineTests(unittest.TestCase):
 
     def test_states(self):
         self.assertEqual(self._line(None, False), "현재 버전 v3.18.3")
-        self.assertEqual(self._line(None, True), "현재 버전 v3.18.3 · 최신")
+        self.assertEqual(self._line(None, True), "현재 버전 v3.18.3  |  최신")
         self.assertEqual(self._line(("3.19.0", "", {}, {}), True),
-                         "현재 버전 v3.18.3 · 새 버전 v3.19.0 있음")
+                         "현재 버전 v3.18.3  |  새 버전 v3.19.0")
 
 
 class RenameRetryTests(unittest.TestCase):

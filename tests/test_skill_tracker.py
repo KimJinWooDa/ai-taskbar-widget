@@ -36,6 +36,7 @@ class SkillTrackerTests(unittest.TestCase):
     SLASH = {
         "hook_event_name": "UserPromptExpansion",
         "session_id": "s9",
+        "turn_id": "delivery-1",
         "expansion_type": "slash_command",
         "command_name": "image-prompt-craft",
         "command_args": "secret words from the prompt",

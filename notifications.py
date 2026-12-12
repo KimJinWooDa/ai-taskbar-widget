@@ -14,6 +14,7 @@ one-line contract. The log is read-only here; the widget never writes it.
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 import re
@@ -48,6 +49,23 @@ _WHEN_FMT = "%Y-%m-%d %H:%M:%S"
 
 def _parse(line: str, index: int) -> dict:
     """한 줄을 항목으로. 형식이 안 맞아도 버리지 않고 본문으로 살린다."""
+    if line.startswith("{"):
+        try:
+            data = json.loads(line)
+            if (isinstance(data, dict) and data.get("v") == 2 and
+                    all(isinstance(data.get(k), str) for k in ("id", "when", "title", "body"))
+                    and re.fullmatch(r"[0-9a-f]{32}", data["id"])):
+                when = data["when"]
+                try:
+                    ts = time.mktime(time.strptime(when, _WHEN_FMT))
+                except (ValueError, OverflowError, OSError):
+                    ts = 0.0
+                return dict(index=index, id=data["id"], when=when, ts=ts,
+                            title=data["title"], body=data["body"],
+                            run=data.get("run") if isinstance(data.get("run"), str) else "",
+                            status=data.get("status") if data.get("status") in ("ok", "error") else "")
+        except ValueError:
+            pass
     m = _LINE_RE.match(line)
     if m:
         when, title, body = m["when"], m["title"], m["body"]
@@ -79,26 +97,35 @@ def run_target(row: dict) -> Path | None:
         return None
     try:
         path = Path(os.path.expandvars(raw))
-        if not path.is_absolute() or not path.exists():
+        if (not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive)
+                or not path.exists()):
             return None            # 상대경로는 기준이 모호, 없는 것은 못 연다
     except (OSError, ValueError):
         return None
     return path
 
 
-def entries() -> list[dict]:
-    """오래된 것부터. 로그가 없거나 못 읽으면 빈 목록.
+def _entries() -> list[dict]:
+    text = LOG_PATH.read_text(encoding="utf-8-sig", errors="replace")
+    seen = {}
+    rows = []
+    for raw in text.split("\n"):
+        line = raw.strip().lstrip("\ufeff")
+        if not line:
+            continue
+        row = _parse(line, len(rows))
+        base = row.get("id") or hashlib.sha256(line.encode("utf-8")).hexdigest()[:32]
+        seen[base] = seen.get(base, 0) + 1
+        row["id"] = base if seen[base] == 1 else f"{base}-{seen[base]}"
+        rows.append(row)
+    return rows
 
-    utf-8-sig로 읽는 이유: PowerShell의 `Add-Content -Encoding UTF8`은 파일을
-    처음 만들 때 BOM을 넣는다. 그대로 두면 첫 줄이 "\\ufeff["로 시작해 형식
-    판정이 어긋나고, 첫 알림만 원문이 그대로 보인다(실측).
-    """
+
+def entries():
     try:
-        text = LOG_PATH.read_text(encoding="utf-8-sig", errors="replace")
+        return _entries()
     except OSError:
         return []
-    lines = [ln.strip().lstrip("﻿") for ln in text.splitlines()]
-    return [_parse(ln, i) for i, ln in enumerate(x for x in lines if x)]
 
 
 def ago(ts: float, now: float | None = None) -> str:
@@ -136,13 +163,13 @@ def _load_counts() -> tuple[int, int]:
     return max(read, cleared), cleared
 
 
-def _save_counts(read: int, cleared: int) -> bool:
+def _save_counts(read: int, cleared: int, /, **state) -> bool:
     """디스크 반영 여부를 돌려준다 — 실패는 호출자가 틱마다 재시도한다."""
     try:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = STATE_PATH.with_name(STATE_PATH.name + ".tmp")
         tmp.write_text(json.dumps({"read_count": int(read),
-                                   "cleared_count": int(cleared)}),
+                                   "cleared_count": int(cleared), **state}),
                        encoding="utf-8")
         os.replace(tmp, STATE_PATH)     # 원자적 교체 — 중간에 죽어도 안 깨진다
         return True
@@ -205,113 +232,118 @@ def _merge_shadow_state(read: int, cleared: int) -> tuple[int, int, bool]:
 
 
 class NotificationService:
-    """Thread-safe cached view of the routine notification log.
-
-    The bar polls twice a second, so the log is only re-read when its
-    modification stamp changes. Everything is best-effort: a missing or
-    unreadable log simply means "no notifications", never an error the
-    user has to see.
-    """
+    """Track individual records across restarts, rotation and transient read errors."""
 
     def __init__(self):
-        self._lock = threading.Lock()
-        self._io_lock = threading.Lock()
-        self._entries: list[dict] = []
-        self._stamp: tuple[float, int] | None = None
+        self._lock = threading.RLock()
+        self._entries = []
+        self._stamp = None
         self._pending_save = False
         read, cleared = _load_counts()
         read, cleared, grew = _merge_shadow_state(read, cleared)
-        self._read_count, self._cleared = read, cleared
-        if grew:
-            self._persist()
-
-    def _persist(self) -> None:
-        """지금 카운트를 디스크에. 실패하면 refresh 틱마다 다시 쓴다.
-
-        실패를 조용히 잊으면 메모리(읽음)와 디스크(안 읽음)가 갈라진 채
-        돌다가 재시작 때 읽은 알림이 되살아난다. 저장 직전에 최신 카운트를
-        다시 읽는 것은 동시 저장이 옛 값으로 새 값을 덮지 않게 하기 위해서다.
-        """
-        with self._io_lock:
-            with self._lock:
-                counts = (self._read_count, self._cleared)
-            ok = _save_counts(*counts)
-            with self._lock:
-                was_pending = self._pending_save
-                if not ok:
-                    self._pending_save = True
-                elif (self._read_count, self._cleared) == counts:
-                    self._pending_save = False
-        if not ok and not was_pending:
-            log.warning("alert read-state save failed - retrying each tick")
-        elif ok and was_pending:
-            log.info("alert read-state save recovered")
-
-    def refresh(self, force: bool = False) -> None:
-        with self._lock:
-            pending = self._pending_save
-        if pending:
-            self._persist()             # 지난 틱에 못 남긴 읽음 표시 재시도
         try:
-            st = LOG_PATH.stat()
-            stamp = (st.st_mtime, st.st_size)
-        except OSError:
-            stamp = None
+            state = json.loads(STATE_PATH.read_text(encoding="utf-8-sig"))
+            if not isinstance(state, dict):
+                state = {}
+        except (OSError, ValueError):
+            state = {}
+
+        def values(key):
+            items = state.get(key)
+            return {x for x in items if isinstance(x, str)} if isinstance(items, list) else set()
+
+        self._legacy = (read, cleared) if grew or state.get("version") != 2 else None
+        self._read = values("read")
+        self._cleared = values("cleared")
+        self._pinned = values("pinned")
+        self._muted = values("muted")
+        if grew:
+            self._pending_save = not _save_counts(read, cleared)
+
+    def _persist(self):
         with self._lock:
-            if not force and stamp == self._stamp:
+            if self._legacy:
+                ok = _save_counts(*self._legacy)
+            else:
+                ok = _save_counts(len(self._read), len(self._cleared), version=2,
+                                  read=sorted(self._read), cleared=sorted(self._cleared),
+                                  pinned=sorted(self._pinned), muted=sorted(self._muted))
+            if not ok and not self._pending_save:
+                log.warning("notification state save failed, will retry")
+            self._pending_save = not ok
+
+    def refresh(self, force=False):
+        with self._lock:
+            if self._pending_save:
+                self._persist()
+            try:
+                st = LOG_PATH.stat()
+                stamp = st.st_mtime_ns, st.st_size
+                if not force and self._stamp == stamp:
+                    return
+                rows = _entries()
+                st = LOG_PATH.stat()
+                if stamp != (st.st_mtime_ns, st.st_size):
+                    return
+            except FileNotFoundError:
+                self._stamp = None
+                self._entries = []
                 return
-        rows = entries() if stamp is not None else []
-        with self._lock:
+            except OSError:
+                return
             self._stamp = stamp
             self._entries = rows
-            if self._read_count > len(rows) or self._cleared > len(rows):
-                # 로그를 지웠거나 갈아치웠다 — 남은 것은 다 읽은 것으로 본다.
-                self._read_count = min(self._read_count, len(rows))
-                self._cleared = min(self._cleared, len(rows))
-                clamped = True
+            if not rows:
+                return
+            ids = {r["id"] for r in rows}
+            dirty = bool((self._read | self._cleared | self._pinned) - ids)
+            if self._legacy:
+                read, cleared = self._legacy
+                self._read.update(r["id"] for r in rows[:read])
+                self._cleared.update(r["id"] for r in rows[:cleared])
+                dirty = dirty or bool(read or cleared)
+                self._legacy = None
+            for group in (self._read, self._cleared, self._pinned):
+                group.intersection_update(ids)
+            if dirty:
+                self._persist()
+
+    def snapshot(self):
+        self.refresh()
+        with self._lock:
+            visible = [dict(r, pinned=r["id"] in self._pinned,
+                            muted=r["title"] in self._muted, read=r["id"] in self._read)
+                       for r in self._entries if r["id"] not in self._cleared]
+            return visible, [r for r in visible if not r["read"] and not r["muted"]]
+
+    def mark_all_read(self, upto=None):
+        rows, _ = self.snapshot()
+        self.change("read", rows[:upto] if upto is not None else rows)
+
+    def change(self, action, rows):
+        with self._lock:
+            ids = {r["id"] for r in rows}
+            if action == "read":
+                if ids <= self._read:
+                    return
+                self._read.update(ids)
+            elif action == "unread":
+                self._read.difference_update(ids)
+            elif action == "clear":
+                self._cleared.update(ids)
+                self._read.update(ids)
+                self._pinned.difference_update(ids)
+            elif action == "pin":
+                self._pinned.symmetric_difference_update(ids)
+            elif action == "mute":
+                self._muted.symmetric_difference_update({r["title"] for r in rows})
             else:
-                clamped = False
-        if clamped:
+                raise ValueError(action)
             self._persist()
 
-    def snapshot(self) -> tuple[list[dict], list[dict]]:
-        """(전체, 안 읽은 것). 둘 다 오래된 것부터."""
-        self.refresh()
+    def cleared_count(self):
         with self._lock:
-            return list(self._entries), list(self._entries[self._read_count:])
+            return len(self._cleared)
 
-    def mark_all_read(self, upto: int | None = None) -> None:
-        """읽음 처리. `upto`를 주면 그 개수까지만 읽은 것으로 본다.
-
-        창에 실제로 보여준 개수를 넘겨야 한다 — 목록을 뜬 뒤 창을 여는 짧은
-        사이에 새 줄이 붙었을 때, 사용자가 못 본 것까지 삼키지 않기 위해서다.
-        생략하면 지금 로그 전체를 읽은 것으로 한다.
-        """
-        if upto is None:
-            self.refresh()
-        with self._lock:
-            total = len(self._entries)
-            n = total if upto is None else max(0, min(int(upto), total))
-            if n <= self._read_count:
-                return                  # 읽음 표시는 뒤로 물러나지 않는다
-            self._read_count = n
-        self._persist()
-
-    def cleared_count(self) -> int:
-        """'모두 지우기'로 목록에서 숨긴 항목 수 — 이 인덱스부터 보여준다."""
-        with self._lock:
-            return self._cleared
-
-    def clear_all(self) -> None:
-        """창의 '모두 지우기'. 로그 파일은 루틴의 기록이라 건드리지 않고
-        (이 모듈은 읽기 전용), 지금까지의 항목을 목록에서 숨기기만 한다.
-        이후에 오는 알림은 평소처럼 쌓인다.
-        """
-        self.refresh()
-        with self._lock:
-            n = len(self._entries)
-            if n <= self._cleared:
-                return
-            self._cleared = n
-            self._read_count = max(self._read_count, n)
-        self._persist()
+    def clear_all(self, rows=None):
+        self.change("clear", rows if rows is not None else self.snapshot()[0])

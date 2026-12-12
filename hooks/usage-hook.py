@@ -5,6 +5,7 @@ API 경로가 막힌 계정에서의 폴백 데이터원. 대화 내용은 저�
 구조 진단 덤프는 환경변수 CLAUDE_WIDGET_DEBUG=1 일 때만 남긴다.
 """
 import json
+import math
 import os
 import sys
 import time
@@ -45,7 +46,7 @@ def shape(o, depth=0):
     if isinstance(o, list):
         return [shape(v, depth + 1) for v in o[:2]]
     if isinstance(o, str):
-        return o[:60]
+        return "string"
     return o
 
 
@@ -65,14 +66,24 @@ if rl:
             return None
         pct = v.get("used_percentage")
         if pct is None and v.get("utilization") is not None:
+            if isinstance(v["utilization"], bool):
+                return None
             u = float(v["utilization"])
-            pct = u * 100 if u <= 1 else u
+            pct = u * 100 if u < 1 else u
         if pct is None:
+            return None
+        if isinstance(pct, bool) or not math.isfinite(float(pct)) or float(pct) < 0:
             return None
         return {"used_percentage": float(pct), "resets_at": v.get("resets_at")}
 
-    windows = {k: norm(v) for k, v in rl.items() if isinstance(v, dict)}
-    windows = {k: v for k, v in windows.items() if v}
+    windows = {}
+    for key, value in rl.items():
+        try:
+            window = norm(value)
+            if window:
+                windows[key] = window
+        except (TypeError, ValueError, OverflowError):
+            continue
     if windows:
         try:
             tmp = f"{OUT}.{os.getpid()}.tmp"
